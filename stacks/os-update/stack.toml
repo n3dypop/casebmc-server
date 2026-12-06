@@ -1,0 +1,19 @@
+# The daily apt upgrade, bundled with casebmc-server. On the server:
+#   sudo casebmc-server install os-update --dir /usr/share/casebmc-server/stacks/os-update
+# or change a copy and send it with stack-push.
+#
+# apt-get update, then upgrade (new packages may come; none are removed),
+# keeping changed configuration files. Upgrades that would remove packages
+# are held back and shown; nothing reboots. The OLED shows it down when the
+# last run failed, a reboot is needed, or no run succeeded for 3 days.
+kind = "local"
+description = "OS upgrade (apt)"
+# One way of upgrading: Debian's unattended-upgrades stops (bin/setup).
+setup = "setup"
+schedule = "04:00"
+exec = "os-update run"
+check = "os-update status"
+# For OLED pages (services.list.os-update.values.<key>): result, last_run,
+# ago (seconds), upgraded, held, reboot (1: needed).
+info = "os-update info"
+interval = 300

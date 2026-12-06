@@ -1,0 +1,13 @@
+#!/bin/sh
+# Once, at install: this stack upgrades every day, so Debian's
+# unattended-upgrades no longer does (one way of upgrading). The file below
+# overrides 20auto-upgrades; remove it to have both.
+set -eu
+f=/etc/apt/apt.conf.d/52casebmc-server-os-update
+cat >"$f" <<'CONF'
+// Written by the os-update stack of casebmc-server, which upgrades every
+// day itself: unattended-upgrades does not. Remove this file to have both.
+APT::Periodic::Unattended-Upgrade "0";
+CONF
+chmod 644 "$f"
+echo "unattended-upgrades: off ($f)"

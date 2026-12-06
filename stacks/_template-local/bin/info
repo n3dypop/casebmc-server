@@ -1,0 +1,11 @@
+#!/bin/sh
+# Values for casebmc's OLED pages: one key=value per line, shown as
+# services.list.<name>.values.<key>. Runs as root after each check (at most
+# 15 s): keep it quick, and print nothing secret (every user can read it).
+set -eu
+# Seconds the program has been running ({...running_for:dur} on a page).
+start=$(systemctl show -P ExecMainStartTimestampMonotonic "casebmc-server-stack@$STACK.service")
+now=$(cut -d . -f 1 /proc/uptime)
+if [ "${start:-0}" -gt 0 ]; then
+    echo "running_for=$((now - start / 1000000))"
+fi

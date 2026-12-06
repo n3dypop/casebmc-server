@@ -1,0 +1,7 @@
+kind = "local"
+description = "CI: schedule"
+schedule = "03:00"
+exec = "test ! -e \"$STATE_DIR/fail\" && touch \"$STATE_DIR/ran\""
+interval = 1
+up_after = 1
+down_after = 1

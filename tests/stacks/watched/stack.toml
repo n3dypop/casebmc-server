@@ -1,0 +1,8 @@
+kind = "local"
+description = "CI: unit"
+unit = "ci-dummy.service"
+critical = true
+on_up = "echo \"$STACK up\" >> /tmp/casebmc-ci/events"
+on_down = "echo \"$STACK down\" >> /tmp/casebmc-ci/events"
+interval = 1
+up_after = 1

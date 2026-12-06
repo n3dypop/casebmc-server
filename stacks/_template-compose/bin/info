@@ -1,0 +1,7 @@
+#!/bin/sh
+# Values for casebmc's OLED pages: one key=value per line, shown as
+# services.list.<name>.values.<key>. Runs as root after each check (at most
+# 15 s): keep it quick, and print nothing secret (every user can read it).
+set -eu
+echo "containers=$(docker ps -q --filter "label=com.docker.compose.project=$STACK" | wc -l)"
+echo "http=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 http://127.0.0.1:18080/ || true)"

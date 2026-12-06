@@ -1,0 +1,84 @@
+name: release
+
+# Push a tag vX.Y.Z (matching Cargo.toml) to publish
+# casebmc-server_X.Y.Z_arm64.deb, casebmc-server-update and SHA256SUMS as a
+# GitHub release. `casebmc-server-update` installs from there.
+# A tag like v1.1.0-rc.1 makes a pre-release with package version 1.1.0~rc.1.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  RUST: "1.100.0"
+  CARGO_DEB: "3.8.0"
+
+jobs:
+  # Every CI check on the tagged commit before anything is built for release.
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  deb:
+    needs: ci
+    # Debian 12 (glibc 2.36): the package then also installs on Raspberry Pi
+    # OS Bookworm, not only on newer releases.
+    runs-on: ubuntu-24.04-arm
+    container: debian:bookworm
+    steps:
+      - name: Tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git build-essential dpkg-dev
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$RUST"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Version
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          crate=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          if [ "$tag" != "$crate" ]; then
+            echo "tag $GITHUB_REF_NAME does not match version $crate in Cargo.toml" >&2
+            exit 1
+          fi
+          echo "DEB_VERSION=$(echo "$tag" | sed 's/-/~/')" >> "$GITHUB_ENV"
+      - run: cargo test --locked
+      - run: cargo install cargo-deb --version "$CARGO_DEB" --locked
+      - name: Package
+        run: |
+          mkdir dist
+          cargo deb --locked --deb-version "$DEB_VERSION" --output dist/
+          cp packaging/casebmc-server-update dist/
+          cd dist && sha256sum casebmc-server_*.deb casebmc-server-update > SHA256SUMS && cat SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dist
+          path: dist/
+
+  publish:
+    needs: deb
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: dist
+          path: dist
+      # Build provenance (Sigstore, no keys to manage):
+      # gh attestation verify casebmc-server_*.deb --repo OWNER/casebmc-server
+      - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: dist/casebmc-server_*.deb
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pre=""
+          case "$GITHUB_REF_NAME" in *-*) pre="--prerelease" ;; esac
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
+            --title "casebmc-server ${GITHUB_REF_NAME#v}" --generate-notes --verify-tag $pre

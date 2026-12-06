@@ -1,0 +1,9 @@
+kind = "compose"
+description = "CI: compose"
+before_start = "printf 'GREETING=hello\\n' > \"$ENV_FILE\""
+reload = "echo \"$STACK reload\" >> /tmp/casebmc-ci/events"
+on_up = "echo \"$STACK up\" >> /tmp/casebmc-ci/events"
+on_down = "echo \"$STACK down\" >> /tmp/casebmc-ci/events"
+interval = 1
+up_after = 2
+down_after = 2

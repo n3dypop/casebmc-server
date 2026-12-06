@@ -1,0 +1,5 @@
+#!/bin/sh
+# The stack's program. bin/ is first in PATH, the directory is the stack's.
+set -eu
+echo "running as $(id -un) in $PWD; state in ${STATE_DIR}"
+exec sleep infinity

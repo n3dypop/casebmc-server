@@ -1,0 +1,7 @@
+kind = "local"
+description = "CI: local"
+exec = "sleep infinity"
+user = "nobody"
+interval = 1
+up_after = 1
+info = "echo stack=$STACK; echo n=42"

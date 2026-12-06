@@ -1,0 +1,29 @@
+# A Docker Compose stack. Copy this directory to stacks/<name>/ (the name
+# becomes the Compose project's), change it, then send it:
+#   scripts/stack-push <host> <name>
+kind = "compose"
+description = "An example web server"
+# label = "web"                 # on the OLED (default: the directory's name)
+
+# Optional. Commands run with sh in the stack's directory, as root, with
+# bin/ first in PATH and STACK, STACK_DIR, SECRETS_DIR, STATE_DIR and
+# ENV_FILE set. ENV_FILE is given to Compose (--env-file), so a
+# before_start that writes it sets values compose.yaml uses.
+# setup = "bin/setup"           # once, when the stack is first installed
+# before_start = "bin/env"      # before `docker compose up`; failing stops the start
+# reload = "bin/reload"         # casebmc-server reload <name>
+
+# The monitor. Without check: every container running, and healthy if it
+# has a health check.
+# check = "curl -fsS http://127.0.0.1:18080/"
+# on_up = "..."                 # when it is found up
+# on_down = "..."               # when it is found down, and when it stops
+
+# After each check: key=value lines that casebmc's OLED pages show as
+# services.list.<name>.values.<key> (README, "Values for the OLED").
+info = "info"
+# interval = 10
+# up_after = 3
+# down_after = 2
+# restart_after = 0             # restart after this many failing checks (0: never)
+# critical = false              # stop and remove need --force

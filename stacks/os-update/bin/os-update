@@ -1,0 +1,91 @@
+#!/bin/sh
+# os-update: the upgrade of the os-update stack.
+#   os-update run      apt-get update and upgrade; keeps the result in STATE_DIR
+#   os-update status   one line; exits 1 when the last run failed, a reboot is
+#                      needed or no run succeeded for 3 days
+#   os-update info     key=value lines for casebmc's OLED pages
+set -eu
+
+LAST=${STATE_DIR:?run by casebmc-server}/last
+OVERDUE=259200
+export DEBIAN_FRONTEND=noninteractive
+
+apt() {
+    apt-get -q -o DPkg::Lock::Timeout=600 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "$@"
+}
+
+field() { sed -n "s/^$1=//p" "$LAST" 2>/dev/null | head -n 1; }
+
+# record ok|failed <message> <held back> <packages upgraded>
+record() {
+    now=$(date +%s)
+    good=$(field last_ok)
+    [ "$1" != ok ] || good=$now
+    mkdir -p "$STATE_DIR"
+    printf 'time=%s\nresult=%s\nlast_ok=%s\nmessage=%s\nheld=%s\nupgraded=%s\n' \
+        "$now" "$1" "${good:-0}" "$2" "$3" "${4:-0}" >"$LAST.tmp"
+    mv "$LAST.tmp" "$LAST"
+}
+
+reboot_pkgs() { sort -u /run/reboot-required.pkgs 2>/dev/null | tr '\n' ' ' | sed 's/ $//'; }
+
+run() {
+    apt update || { record failed "apt-get update failed" ""; exit 1; }
+    count=$(apt-get -s --with-new-pkgs upgrade 2>/dev/null | grep -c '^Inst ' || true)
+    apt -y --with-new-pkgs upgrade || { record failed "apt-get upgrade failed" ""; exit 1; }
+    held=$(apt-get -s full-upgrade 2>/dev/null | sed -n 's/^Inst \([^ ]*\).*/\1/p' | tr '\n' ' ' | sed 's/ $//')
+    [ -z "$held" ] || echo "held back, as they would remove packages (apt full-upgrade): $held"
+    apt -y autoclean || true
+    record ok "done" "$held" "$count"
+    echo "$count packages upgraded"
+    [ ! -e /run/reboot-required ] || echo "a reboot is needed: $(reboot_pkgs)"
+}
+
+status() {
+    if [ ! -r "$LAST" ]; then
+        echo "not run yet"
+        return 0
+    fi
+    when=$(date -d "@$(field time)" '+%Y-%m-%d %H:%M')
+    if [ "$(field result)" != ok ]; then
+        echo "failed $when: $(field message)"
+        return 1
+    fi
+    if [ -e /run/reboot-required ]; then
+        echo "reboot needed $(reboot_pkgs)"
+        return 1
+    fi
+    age=$(($(date +%s) - $(field last_ok)))
+    if [ "$age" -gt "$OVERDUE" ]; then
+        echo "no upgrade for $((age / 86400)) days"
+        return 1
+    fi
+    held=$(field held)
+    if [ -n "$held" ]; then
+        echo "held back: $held"
+    else
+        echo "up to date $when"
+    fi
+}
+
+info() {
+    if [ -e /run/reboot-required ]; then echo "reboot=1"; else echo "reboot=0"; fi
+    if [ ! -r "$LAST" ]; then
+        echo "result=none"
+        return 0
+    fi
+    time=$(field time)
+    echo "result=$(field result)"
+    echo "last_run=$(date -d "@$time" '+%m-%d %H:%M')"
+    echo "ago=$(($(date +%s) - time))"
+    echo "upgraded=$(field upgraded)"
+    held=$(field held)
+    echo "held=$(printf '%s' "$held" | wc -w)"
+}
+
+case ${1:-} in
+    run) run ;;
+    status) status ;;
+    info) info ;;
+    *) echo "usage: os-update run|status|info" >&2; exit 2 ;;
+esac

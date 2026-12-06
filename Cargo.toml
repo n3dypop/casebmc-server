@@ -1,0 +1,62 @@
+[package]
+name = "casebmc-server"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT"
+description = "Stacks for a small home server: Docker Compose projects, local programs, timed jobs and existing services, each started by systemd and watched by a monitor whose state casebmc shows."
+repository = "https://github.com/n3dypop/casebmc-server"
+readme = "README.md"
+keywords = ["raspberry-pi", "systemd", "docker-compose", "home-server"]
+categories = ["command-line-utilities"]
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tar = { version = "0.4", default-features = false }
+toml = "0.8"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+
+[package.metadata.deb]
+maintainer = "n3dypop"
+copyright = "casebmc-server contributors"
+license-file = ["LICENSE", "0"]
+extended-description = """\
+casebmc-server runs the stacks of a small home server through systemd. A \
+stack is one directory with a stack.toml: a Docker Compose project, a local \
+program kept running, a job run at set times, or a service that is already \
+there (Tailscale, say). Each has a monitor that checks it and runs commands \
+when it goes up or down; casebmc shows the monitors' states on the case's \
+OLED. Stacks are written on another machine and sent with stack-push."""
+section = "admin"
+priority = "optional"
+depends = "$auto, systemd"
+recommends = "casebmc, docker-compose-plugin | docker-compose"
+maintainer-scripts = "packaging/debian/"
+assets = [
+    ["target/release/casebmc-server", "usr/sbin/", "755"],
+    ["packaging/casebmc-server-update", "usr/sbin/", "755"],
+    ["packaging/20-casebmc-server.toml", "usr/lib/casebmc/casebmc.d/", "644"],
+    ["packaging/tmpfiles.d/casebmc-server.conf", "usr/lib/tmpfiles.d/", "644"],
+    ["packaging/docker-daemon.json.example", "usr/share/casebmc-server/", "644"],
+    ["stacks/os-update/stack.toml", "usr/share/casebmc-server/stacks/os-update/", "644"],
+    ["stacks/os-update/bin/os-update", "usr/share/casebmc-server/stacks/os-update/bin/", "755"],
+    ["stacks/os-update/bin/setup", "usr/share/casebmc-server/stacks/os-update/bin/", "755"],
+    ["stacks/_template-compose/stack.toml", "usr/share/casebmc-server/stacks/_template-compose/", "644"],
+    ["stacks/_template-compose/compose.yaml", "usr/share/casebmc-server/stacks/_template-compose/", "644"],
+    ["stacks/_template-compose/secrets.example", "usr/share/casebmc-server/stacks/_template-compose/", "644"],
+    ["stacks/_template-compose/bin/info", "usr/share/casebmc-server/stacks/_template-compose/bin/", "755"],
+    ["stacks/_template-local/stack.toml", "usr/share/casebmc-server/stacks/_template-local/", "644"],
+    ["stacks/_template-local/bin/run", "usr/share/casebmc-server/stacks/_template-local/bin/", "755"],
+    ["stacks/_template-local/bin/info", "usr/share/casebmc-server/stacks/_template-local/bin/", "755"],
+    ["README.md", "usr/share/doc/casebmc-server/", "644"],
+]

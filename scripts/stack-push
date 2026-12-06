@@ -1,0 +1,44 @@
+#!/bin/sh
+# stack-push: send stacks to a server and install them there.
+#
+#   scripts/stack-push HOST NAME...
+#
+# Each stacks/NAME/ is packed (tar), copied to HOST over ssh and installed
+# with `sudo casebmc-server install NAME`, which checks it, puts it in
+# /etc/casebmc-server/stacks/NAME/ and says what changed. sudo may ask for a
+# password. SSH (default ssh) is the ssh command, with options if needed:
+#   SSH="ssh -i ~/.ssh/key" scripts/stack-push pi.local web
+set -eu
+
+die() {
+    echo "stack-push: $*" >&2
+    exit 1
+}
+
+[ $# -ge 2 ] || die "usage: stack-push HOST NAME..."
+HOST=$1
+shift
+SSH=${SSH:-ssh}
+STACKS=${STACKS_DIR:-$(cd "$(dirname "$0")/.." && pwd)/stacks}
+
+for name; do
+    case $name in
+        _*) die "$name is a template: copy it to stacks/<name>/ first" ;;
+        "" | *[!a-z0-9_-]*) die "$name is not a stack name" ;;
+    esac
+    [ -f "$STACKS/$name/stack.toml" ] || die "no $STACKS/$name/stack.toml"
+done
+
+for name; do
+    echo "== $name -> $HOST"
+    # shellcheck disable=SC2086 # SSH may hold options
+    remote=$($SSH "$HOST" 'mktemp /tmp/casebmc-server-push.XXXXXX')
+    case $remote in
+        /tmp/casebmc-server-push.*) ;;
+        *) die "unexpected answer from $HOST: $remote" ;;
+    esac
+    # shellcheck disable=SC2086
+    tar -C "$STACKS/$name" --exclude=.git --exclude=.env --exclude='*~' -cf - . | $SSH "$HOST" "cat > '$remote'"
+    # shellcheck disable=SC2086
+    $SSH -t "$HOST" "sudo casebmc-server install '$name' --file '$remote'; s=\$?; rm -f '$remote'; exit \$s"
+done

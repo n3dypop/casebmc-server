@@ -1,0 +1,33 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = "configure" ]; then
+    systemd-tmpfiles --create casebmc-server.conf >/dev/null 2>&1 || true
+    # The stacks' units, as this version writes them.
+    /usr/sbin/casebmc-server _regen || true
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    # casebmcd reads the new drop-in (20-casebmc-server.toml).
+    systemctl try-reload-or-restart casebmcd.service >/dev/null 2>&1 || true
+    if [ -n "$2" ] && dpkg --compare-versions "$2" lt 1.0.0; then
+        # casebmc-server 0.x: its daily upgrade is the os-update stack now,
+        # and its stacks are taken over by `casebmc-server install <name>`.
+        for t in casebmc-host-upgrade.timer casebmc-host-status.timer; do
+            systemctl stop "$t" >/dev/null 2>&1 || true
+            rm -f "/etc/systemd/system/timers.target.wants/$t"
+        done
+        rm -f /run/casebmc-server/host-upgrade.json /var/lib/casebmc-server/host-upgrade.json
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        echo "casebmc-server: stacks of casebmc-server 0.x keep running until you install them again:" >&2
+        echo "  stack-push <host> <name> (or casebmc-server install <name> --dir <dir>) takes each over." >&2
+        echo "  The daily apt upgrade is now a stack: casebmc-server install os-update --dir /usr/share/casebmc-server/stacks/os-update" >&2
+    elif [ -n "$2" ]; then
+        # Running monitors move to the new program; one that is up hands
+        # over without on_down.
+        systemctl try-restart 'casebmc-server-monitor@*.service' >/dev/null 2>&1 || true
+    else
+        echo "casebmc-server: send stacks with stack-push, or install one from a directory:" >&2
+        echo "  casebmc-server install os-update --dir /usr/share/casebmc-server/stacks/os-update" >&2
+    fi
+fi
+
+exit 0

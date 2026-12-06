@@ -1,0 +1,223 @@
+# casebmc-server
+
+casebmc-server runs the stacks of a small home server through systemd. A
+stack is one directory with a `stack.toml`:
+
+- a **Docker Compose** project,
+- a **local** program, kept running,
+- a **schedule**: a program run at set times,
+- or a **unit** that is already there (Tailscale, say), which the stack only
+  sets up and watches.
+
+Every stack has a monitor. It checks the stack, runs `on_up` / `on_down`
+when the stack goes up or down (and `on_down` when it stops), and writes the
+state where [casebmc](https://github.com/n3dypop/casebmc) shows it: on the
+case's OLED, in `casebmc status` and in its metrics.
+
+Stacks are written on another machine and sent to the server with
+`stack-push`, which packs one, copies it over ssh and installs it there.
+The copy on your machine is the original; nothing on the server is edited
+by hand.
+
+casebmc-server is an independent project. It has no web interface and
+keeps nothing running but the monitors.
+
+## Install
+
+On the server (Debian 12 or newer, or Raspberry Pi OS, arm64):
+
+```sh
+curl -fsSLO https://github.com/n3dypop/casebmc-server/releases/latest/download/casebmc-server-update
+sudo sh casebmc-server-update
+```
+
+`casebmc-server-update` checks the package against the release's
+`SHA256SUMS` and installs it with apt; installed, it updates the package
+the same way (`sudo casebmc-server-update`). Each package also has a build
+attestation: `gh attestation verify casebmc-server_*.deb --repo n3dypop/casebmc-server`.
+
+Compose stacks need Docker Engine and its Compose plugin. `casebmc-server
+doctor` checks what the stacks rely on, Docker's settings among them
+(`/usr/share/casebmc-server/docker-daemon.json.example`).
+
+## Stacks
+
+On your machine, in a clone of this repository:
+
+```
+stacks/
+  _template-compose/   a Compose stack to copy
+  _template-local/     a local stack to copy
+  os-update/           the daily apt upgrade (bundled)
+  web/                 your stacks: not tracked by this repository
+```
+
+Copy a template to `stacks/<name>/` (1-32 of `a-z`, `0-9`, `_`, `-`), change
+it, then send it:
+
+```sh
+scripts/stack-push myserver web
+```
+
+`stack-push` runs `sudo casebmc-server install web` on the server, which
+checks the stack, puts it in `/etc/casebmc-server/stacks/web/`, writes its
+systemd units and says what changed. A new stack runs its `setup` and
+starts. A stack already there keeps running; `install` says whether
+`restart` or `reload` applies the change. Files are updated in place, so a
+container that mounts a directory of the stack sees the new files.
+
+Everything a stack needs is in its directory: `compose.yaml`, scripts in
+`bin/` (made executable), configuration files. Secrets are not: they live
+only on the server (see below).
+
+### stack.toml
+
+```toml
+kind = "compose"             # or "local"
+description = "AdGuard Home"
+label = "dns"                # on the OLED (default: the name)
+
+# kind = "local": one of
+exec = "bin/run"             # kept running, restarted when it fails ...
+schedule = "04:00"           # ... or, with exec, run at these times
+unit = "tailscaled.service"  # a unit that is already there
+user = "pi"                  # exec runs as this user; with unit, a user's unit
+
+setup = "bin/setup"          # once, when the stack is first installed
+before_start = "bin/env"     # before starting; failing stops the start
+reload = "bin/reload"        # casebmc-server reload <name>
+check = "bin/probe"          # the monitor's check: exit 0 is healthy
+on_up = "bin/announce"       # when the monitor finds it up
+on_down = "bin/withdraw"     # when it finds it down, and when it stops
+info = "bin/info"            # after each check: values for casebmc's OLED (below)
+interval = 10                # seconds between checks
+up_after = 3                 # passing checks in a row to be up
+down_after = 2               # failing checks in a row to be down
+restart_after = 0            # restart after this many failing checks (0: never)
+critical = false             # stop and remove need --force
+```
+
+Commands run with `sh -c` in the stack's directory, as root (`exec` as
+`user`), with the stack's `bin/` first in `PATH` and:
+
+| Variable | |
+| --- | --- |
+| `STACK`, `STACK_DIR` | the name and `/etc/casebmc-server/stacks/<name>` |
+| `STACK_USER` | `user` (default `root`) |
+| `SECRETS_DIR` | `/etc/casebmc-server/secrets/<name>` (root only) |
+| `STATE_DIR` | `/var/lib/casebmc-server/<name>/data`, kept across reboots, owned by `user` |
+| `ENV_FILE` | `/run/casebmc-server/env/<name>.env`: written by `before_start`, given to Compose as `--env-file` |
+
+`schedule` is `HH:MM` (every day) or a systemd calendar event (`Mon 03:00`).
+
+Without `check`, the monitor checks by kind: every container running (and
+healthy, if it has a health check); the unit active; the last scheduled run
+succeeded. Compose stacks also go down at once when a container stops.
+
+At start the monitor runs `on_down` once and counts the stack as down until
+`up_after` checks pass, so `on_up` / `on_down` can switch something that
+must only be on while the stack works (a DNS server announced to a network,
+say). A restart of the monitor alone (a package upgrade) while the stack is
+up hands over without `on_down`.
+
+### Values for the OLED
+
+`info` tells casebmc about the stack, for OLED pages of its own. The
+monitor runs it after each check (as root, like `check`, at most 15 s) and
+reads one `key=value` per line:
+
+```sh
+#!/bin/sh
+echo "queries=$(get-count)"
+echo "version=1.2.3"
+```
+
+Keys are 1-32 of `a-z`, `0-9`, `_`; a value written as a decimal number is
+a number (for bars and formats), anything else text (at most 64
+characters); at most 16 values. Other lines are passed over and logged
+once. When `info` fails, the stack has no values until it works again;
+a stopped stack has none.
+
+The values go in the monitor's state, which casebmc reads, as the
+variables `services.list.<name>.values.<key>` of custom pages:
+
+```toml
+[oled.custom.dns]
+items = [
+  { kind = "text", x = 0, y = 0, text = "DNS {services.list.adguardhome.state:upper}" },
+  { kind = "text", x = 0, y = 16, text = "{services.list.adguardhome.values.queries} queries" },
+  { kind = "bar", x = 0, y = 34, w = 128, h = 8, value = "services.list.adguardhome.values.blocked_percent" },
+]
+```
+
+`casebmc-server status <name>` shows the values of the last check, and
+`casebmc oled vars <name>` what casebmc has. The state file can be read by
+every user of the server: values are not for secrets.
+
+### Secrets
+
+Stacks carry a `secrets.example` with the names of what they read, never
+the values. The values are put on the server once:
+
+```sh
+sudo install -m 600 /dev/stdin /etc/casebmc-server/secrets/web/api-token
+```
+
+`install` never touches them; `remove` keeps them unless `--purge`.
+
+## Commands
+
+```
+casebmc-server list                    every stack: kind, running, the monitor's state
+casebmc-server status <name>
+casebmc-server start|stop|restart|reload <name>   (stop a critical stack with --force)
+casebmc-server logs <name> [--monitor] [-f ...]
+casebmc-server run <name>              run a schedule now
+casebmc-server setup <name>            run setup again
+casebmc-server install <name> [--file <tar> | --dir <dir>]
+casebmc-server remove <name> [--force] [--purge]
+casebmc-server check [<dir>]           check a stack directory, or every installed stack
+casebmc-server doctor                  check the host; changes nothing
+```
+
+`start` and `stop` also decide whether the stack starts at boot. A unit
+stack's `stop` stops (and disables) its unit; `remove` leaves the unit
+running and only stops watching it.
+
+## The daily upgrade
+
+`stacks/os-update` runs `apt-get update` and `upgrade` every day at 04:00,
+keeping changed configuration files; upgrades that would remove packages
+are held back and shown, and nothing reboots. The OLED shows it down when
+the last run failed, a reboot is needed, or no run succeeded for 3 days.
+Its `setup` turns Debian's unattended-upgrades off, leaving one way of
+upgrading. It is in the package too:
+
+```sh
+sudo casebmc-server install os-update --dir /usr/share/casebmc-server/stacks/os-update
+```
+
+## Files
+
+| Path | |
+| --- | --- |
+| `/etc/casebmc-server/stacks/<name>/` | the stacks |
+| `/etc/casebmc-server/secrets/<name>/` | their secrets |
+| `/etc/systemd/system/casebmc-server-stack@<name>.service`, `.timer` | written by `install` |
+| `/etc/systemd/system/casebmc-server-monitor@<name>.service` | the monitor |
+| `/run/casebmc-server/<name>.json` | the monitor's state (casebmc reads it) |
+| `/var/lib/casebmc-server/<name>/` | `STATE_DIR` and the last scheduled run |
+
+## From casebmc-server 0.x
+
+0.x ran Compose stacks from `server.stacks_dir` of casebmc's configuration
+(`casebmc-stack@<name>`). After the upgrade they keep running; `install`
+of a stack of the same name takes it over: the old units stop without
+`compose down` or `ON_DOWN`, and the new monitor goes on `up` when the old
+one was. `hooks/pre-start` becomes `before_start`, `hooks/reload`
+`reload`, and `monitor.conf`'s keys the same keys in `stack.toml`. The
+daily upgrade (`host.upgrade`) is the `os-update` stack.
+
+## License
+
+MIT

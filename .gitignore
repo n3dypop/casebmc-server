@@ -1,0 +1,7 @@
+/target
+# Stacks you add are yours, not this repository's: only the templates and
+# the bundled os-update are tracked.
+/stacks/*
+!/stacks/_template-compose/
+!/stacks/_template-local/
+!/stacks/os-update/

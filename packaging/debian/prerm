@@ -1,0 +1,11 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = "remove" ]; then
+    # Without casebmc-server the stacks' units cannot run: stop them (their
+    # monitors run on_down first). Containers are removed, volumes kept;
+    # services a stack only watches (unit = ...) keep running.
+    /usr/sbin/casebmc-server _prerm || true
+fi
+
+exit 0
