@@ -11,8 +11,9 @@
 //! - `up_after` passing checks in a row make it up and run `on_up`.
 //! - `down_after` failing checks in a row make it down and run `on_down`
 //!   (retried at the next check when it fails).
-//! - Compose: a container of the stack being killed, stopped, dying, running
-//!   out of memory or paused makes it down at once.
+//! - Compose: a container of the stack exiting (`die`), stopped, running out
+//!   of memory or paused makes it down at once. A signal alone (`kill`, such
+//!   as a SIGHUP that makes a server re-read its settings) does not.
 //! - When the monitor ends (the stack stopping, shutdown, or the monitor
 //!   failing), `on_down` runs. The state left is `stopped` when the stack
 //!   was stopped, `down` when the monitor or the stack failed.
@@ -40,7 +41,9 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 /// Docker events that make a stack down at once.
-const STOP_ACTIONS: [&str; 5] = ["kill", "stop", "die", "oom", "pause"];
+/// Not `kill`: Docker sends it for every signal, also those that do not end
+/// the container; one that does is followed by `die`.
+const STOP_ACTIONS: [&str; 4] = ["die", "stop", "oom", "pause"];
 const HOOK_TIMEOUT: Duration = Duration::from_secs(90);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 const DOCKER_TIMEOUT: Duration = Duration::from_secs(15);
@@ -293,7 +296,7 @@ impl Tracker {
     /// Takes a Docker event (`<action> <container>`); returns `Down` when it
     /// stops a container.
     pub fn event(&mut self, ev: &str) -> Option<Word> {
-        if !STOP_ACTIONS.iter().any(|a| ev.starts_with(a)) {
+        if !STOP_ACTIONS.contains(&ev.split_whitespace().next().unwrap_or("")) {
             return None;
         }
         self.ok = 0;
@@ -707,6 +710,9 @@ mod tests {
         let mut t = Tracker::new(0);
         t.state = Word::Up;
         assert_eq!(t.event("start web-1"), None);
+        // A signal alone (a reload by SIGHUP) or an exec ending is no stop.
+        assert_eq!(t.event("kill web-1"), None);
+        assert_eq!(t.event("exec_die web-1"), None);
         assert_eq!(t.event("die web-1"), Some(Word::Down));
         assert_eq!(t.last, "event: die web-1");
         t.moved(Word::Down, true, 1);
