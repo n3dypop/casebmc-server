@@ -21,6 +21,7 @@ mod doctor;
 mod install;
 mod monitor;
 mod paths;
+mod secret;
 mod stack;
 mod state;
 mod steps;

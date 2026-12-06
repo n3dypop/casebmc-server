@@ -200,6 +200,13 @@ impl Spec {
             } else if seen.contains(&s.name) {
                 e.push(format!("{}: `{}` is there twice", SECRETS_FILE, s.name));
             } else {
+                for (i, k) in s.keys.iter().enumerate() {
+                    if !is_key(k) {
+                        e.push(format!("{}: `{}` of {} is not a key (A-Z, a-z, 0-9 and _)", SECRETS_FILE, k, s.name));
+                    } else if s.keys[..i].contains(k) {
+                        e.push(format!("{}: key `{}` of {} is there twice", SECRETS_FILE, k, s.name));
+                    }
+                }
                 seen.push(s.name);
             }
         }
@@ -339,20 +346,39 @@ pub struct Secret {
     pub name: String,
     /// The stack does not work as meant without it.
     pub required: bool,
+    /// The file holds `KEY=value` lines for these; with none, it holds the
+    /// value alone.
+    pub keys: Vec<String>,
 }
 
-/// The secrets `secrets.example` in `dir` names: one per line, `?` after
-/// the name when the stack works without it; `#` begins a comment line.
+/// The secrets `secrets.example` in `dir` names, one per line: the name,
+/// `?` after it when the stack works without it, then the keys if the file
+/// holds `KEY=value` lines. `#` begins a comment line.
 pub fn secrets(dir: &Path) -> Vec<Secret> {
     let text = std::fs::read_to_string(dir.join(SECRETS_FILE)).unwrap_or_default();
     text.lines()
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .map(|l| match l.strip_suffix('?') {
-            Some(n) => Secret { name: n.trim().to_string(), required: false },
-            None => Secret { name: l.to_string(), required: true },
+        .map(|l| {
+            let mut words = l.split_whitespace().peekable();
+            let first = words.next().unwrap_or("");
+            let (name, mut required) = match first.strip_suffix('?') {
+                Some(n) => (n, false),
+                None => (first, true),
+            };
+            // `name ?`, as older files may have it.
+            if required && words.next_if_eq(&"?").is_some() {
+                required = false;
+            }
+            Secret { name: name.to_string(), required, keys: words.map(String::from).collect() }
         })
         .collect()
+}
+
+/// Whether `k` can be a key of a secret: a letter or `_`, then letters,
+/// digits and `_` (a shell variable's name).
+pub fn is_key(k: &str) -> bool {
+    k.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 impl Stack {
@@ -474,17 +500,25 @@ mod tests {
         let p = Paths::under(d.path());
         std::fs::create_dir_all(p.stack("dns")).unwrap();
         std::fs::write(p.stack("dns").join(FILE), "kind = \"local\"\nexec = \"x\"\n").unwrap();
-        std::fs::write(p.stack("dns").join(SECRETS_FILE), "# names only\napi-token\n\n  stats ? \n").unwrap();
+        std::fs::write(p.stack("dns").join(SECRETS_FILE), "# names only\napi-token\n\n  stats ?  USER _PASS2 \n").unwrap();
         let s = Stack::load(&p, "dns").unwrap();
         let names = |v: Vec<Secret>| v.into_iter().map(|s| (s.name, s.required)).collect::<Vec<_>>();
         assert_eq!(names(s.missing_secrets(&p)), [("api-token".to_string(), true), ("stats".to_string(), false)]);
+        assert_eq!(secrets(&s.dir)[1].keys, ["USER", "_PASS2"]);
+        assert!(secrets(&s.dir)[0].keys.is_empty());
         std::fs::create_dir_all(p.secrets("dns")).unwrap();
         std::fs::write(p.secrets("dns").join("api-token"), "x").unwrap();
         assert_eq!(names(s.missing_secrets(&p)), [("stats".to_string(), false)]);
-        for bad in ["../x", "a # note", "a??", "?"] {
+        for bad in ["../x", "a??", "?"] {
             std::fs::write(p.stack("dns").join(SECRETS_FILE), format!("{}\n", bad)).unwrap();
             assert!(Stack::load(&p, "dns").unwrap_err().contains("is not a secret name"), "{}", bad);
         }
+        for bad in ["a # note", "a? ? B", "a 1B", "a B-C"] {
+            std::fs::write(p.stack("dns").join(SECRETS_FILE), format!("{}\n", bad)).unwrap();
+            assert!(Stack::load(&p, "dns").unwrap_err().contains("is not a key"), "{}", bad);
+        }
+        std::fs::write(p.stack("dns").join(SECRETS_FILE), "a B B\n").unwrap();
+        assert!(Stack::load(&p, "dns").unwrap_err().contains("key `B` of a is there twice"));
         std::fs::write(p.stack("dns").join(SECRETS_FILE), "a\na?\n").unwrap();
         assert!(Stack::load(&p, "dns").unwrap_err().contains("`a` is there twice"));
     }

@@ -179,23 +179,38 @@ every user of the server: values are not for secrets.
 
 ### Secrets
 
+Passwords and API keys live only on the server, one file per secret in
+`/etc/casebmc-server/secrets/<name>/` (root, 0600), which the stack's
+commands get as `SECRETS_DIR`. Nothing else keeps them: not the stack,
+not the state casebmc shows, not the logs. Keep your own copy in a
+password manager.
+
 Stacks carry a `secrets.example` with the names of what they read, one
-per line (`a-z`, `A-Z`, `0-9`, `.`, `_`, `-`), never the values; `?` after
-a name marks one the stack works without, and a line beginning with `#`
-is a comment:
+per line (`a-z`, `A-Z`, `0-9`, `.`, `_`, `-`), never the values. `?`
+after a name marks one the stack works without. Keys after the name make
+the file `KEY=value` lines; without keys it holds the value alone. A line
+beginning with `#` is a comment:
 
 ```
 api-token
-stats-login?
+stats-login? STATS_USER STATS_PASSWORD
 ```
 
-The values are put on the server once:
+`secret` asks for each value without showing it and writes the file:
 
 ```sh
-sudo install -m 600 /dev/stdin /etc/casebmc-server/secrets/web/api-token
+sudo casebmc-server secret web                # which are set, and when
+sudo casebmc-server secret web api-token      # asks for the token
+sudo casebmc-server secret web stats-login    # asks for STATS_USER, then STATS_PASSWORD
+ssh -t pi sudo casebmc-server secret web api-token   # from another machine
 ```
 
-`install` never touches them, but says which are missing; `doctor` (as
+It also reads standard input when that is not a terminal (the value, or
+the `KEY=value` lines), so a password manager's command line can feed it.
+`--remove` removes one. The stack's commands read the file when they next
+run; one that reads it only at start needs `restart`.
+
+`install` never touches secrets, but says which are missing; `doctor` (as
 root) warns about a missing one that is not marked `?`. `remove` keeps
 them unless `--purge`.
 

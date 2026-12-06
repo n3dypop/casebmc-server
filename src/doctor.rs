@@ -73,10 +73,8 @@ pub fn notes(paths: &Paths) -> Vec<Note> {
                     } else {
                         for m in s.missing_secrets(paths).into_iter().filter(|m| m.required) {
                             n.push(Note::Warn(format!(
-                                "{}: secret `{}` is missing ({})",
-                                name,
-                                m.name,
-                                paths.secrets(name).join(&m.name).display()
+                                "{}: secret `{}` is missing (sudo casebmc-server secret {} {})",
+                                name, m.name, name, m.name
                             )));
                         }
                     }

@@ -407,15 +407,9 @@ fn running(s: &Stack) -> bool {
 /// Says which secrets `secrets.example` names are not on this machine,
 /// and how to put a missing one there.
 fn note_secrets(paths: &Paths, s: &Stack) {
-    let dir = paths.secrets(&s.name);
     for m in s.missing_secrets(paths) {
         if m.required {
-            println!(
-                "{}: secret `{}` is missing; put it there with `sudo install -m 600 /dev/stdin {}`",
-                s.name,
-                m.name,
-                dir.join(&m.name).display()
-            );
+            println!("{}: secret `{}` is missing; set it with `sudo casebmc-server secret {} {}`", s.name, m.name, s.name, m.name);
         } else {
             println!("{}: secret `{}` is not set (optional)", s.name, m.name);
         }

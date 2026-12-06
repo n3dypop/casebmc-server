@@ -3,7 +3,7 @@
 use crate::install::{self, Source};
 use crate::paths::Paths;
 use crate::util::is_root;
-use crate::{commands, doctor, monitor, state, steps, systemd};
+use crate::{commands, doctor, monitor, secret, state, steps, systemd};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
@@ -73,6 +73,16 @@ enum Cmd {
         #[arg(long)]
         purge: bool,
     },
+    /// A stack's secrets: which are set, or set one (asked for without being
+    /// shown, or read from standard input). Values are never printed.
+    Secret {
+        name: String,
+        /// The secret to set (a name in the stack's secrets.example).
+        secret: Option<String>,
+        /// Remove it instead.
+        #[arg(long, requires = "secret")]
+        remove: bool,
+    },
     /// Check a stack directory (a template too), or every installed stack.
     Check { dir: Option<PathBuf> },
     /// Check what the stacks rely on (Docker's settings, memory cgroup, ...); changes nothing.
@@ -124,6 +134,7 @@ fn run(cli: Cli) -> Result<(), String> {
             | Cmd::Setup { .. }
             | Cmd::Install { .. }
             | Cmd::Remove { .. }
+            | Cmd::Secret { .. }
     );
     // Run by systemd: as root, except _exec (the stack's user).
     let internal = matches!(
@@ -169,6 +180,9 @@ fn run(cli: Cli) -> Result<(), String> {
             install::install(&paths, &name, src)
         }
         Cmd::Remove { name, force, purge } => commands::remove(&paths, &name, force, purge),
+        Cmd::Secret { name, secret: None, .. } => secret::list(&paths, &name),
+        Cmd::Secret { name, secret: Some(s), remove: false } => secret::set(&paths, &name, &s),
+        Cmd::Secret { name, secret: Some(s), remove: true } => secret::remove(&paths, &name, &s),
         Cmd::Check { dir } => install::check(&paths, dir.as_deref()),
         Cmd::Doctor => match doctor::doctor(&paths) {
             0 => Ok(()),
@@ -225,6 +239,11 @@ mod tests {
         assert!(matches!(c.cmd, Some(Cmd::Logs { ref args, monitor: false, .. }) if args == &["-f", "-n", "5"]));
         assert!(Cli::try_parse_from(["casebmc-server"]).unwrap().cmd.is_none());
         assert!(Cli::try_parse_from(["casebmc-server", "install", "x", "--file", "a", "--dir", "b"]).is_err());
+        assert!(Cli::try_parse_from(["casebmc-server", "secret", "x", "--remove"]).is_err());
+        assert!(matches!(
+            Cli::try_parse_from(["casebmc-server", "secret", "x", "api", "--remove"]).unwrap().cmd,
+            Some(Cmd::Secret { secret: Some(_), remove: true, .. })
+        ));
         assert!(matches!(
             Cli::try_parse_from(["casebmc-server", "stop", "x", "--force"]).unwrap().cmd,
             Some(Cmd::Stop { force: true, .. })
