@@ -64,7 +64,6 @@ else
 fi
 case $BASE in
     https://*) ;;
-    file://*) fetch() { cp "${1#file://}" "$2"; } ;; # tests
     *) die "CASEBMC_SERVER_RELEASES must be an https:// URL" ;;
 esac
 

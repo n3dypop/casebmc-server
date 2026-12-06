@@ -28,7 +28,7 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
       - name: Shell scripts
-        run: shellcheck packaging/casebmc-server-update packaging/debian/* scripts/stack-push stacks/os-update/bin/* stacks/_template-local/bin/* tests/integration.sh
+        run: shellcheck packaging/casebmc-server-update packaging/debian/* scripts/stack-push stacks/os-update/bin/* stacks/_template-local/bin/* stacks/_template-compose/bin/* tests/integration.sh
 
   msrv:
     runs-on: ubuntu-latest

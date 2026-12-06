@@ -6,7 +6,9 @@ if [ "$1" = "configure" ]; then
     # The stacks' units, as this version writes them.
     /usr/sbin/casebmc-server _regen || true
     systemctl daemon-reload >/dev/null 2>&1 || true
-    # casebmcd reads the new drop-in (20-casebmc-server.toml).
+    # casebmcd reads the drop-in (casebmc.d/20-casebmc-server.toml); a
+    # reload is a SIGHUP, so it is done every time (also after a remove,
+    # which left casebmcd without it).
     systemctl try-reload-or-restart casebmcd.service >/dev/null 2>&1 || true
     if [ -n "$2" ] && dpkg --compare-versions "$2" lt 1.0.0; then
         # casebmc-server 0.x: its daily upgrade is the os-update stack now,

@@ -1,6 +1,6 @@
 //! Where things are.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// The program, as the units run it.
 pub const PROGRAM: &str = "/usr/sbin/casebmc-server";
@@ -30,8 +30,9 @@ impl Default for Paths {
 }
 
 impl Paths {
-    /// Everything under `root` (tests).
-    pub fn under(root: &Path) -> Paths {
+    /// Everything under `root`.
+    #[cfg(test)]
+    pub fn under(root: &std::path::Path) -> Paths {
         Paths { etc: root.join("etc"), run: root.join("run"), lib: root.join("lib"), units: root.join("units") }
     }
 

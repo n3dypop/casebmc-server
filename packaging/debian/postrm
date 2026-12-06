@@ -2,12 +2,16 @@
 set -e
 
 if [ "$1" = "purge" ]; then
-    # The units written for the stacks. The stacks themselves and their
-    # secrets (/etc/casebmc-server) are yours and stay.
+    # The units written for the stacks and what casebmc-server keeps for
+    # itself. The stacks, their secrets (/etc/casebmc-server) and their
+    # STATE_DIR (/var/lib/casebmc-server/<name>/data) are yours and stay.
     rm -f /etc/systemd/system/casebmc-server-stack@*.service /etc/systemd/system/casebmc-server-stack@*.timer \
         /etc/systemd/system/casebmc-server-monitor@*.service \
         /etc/systemd/system/*.wants/casebmc-server-stack@* /etc/systemd/system/*.wants/casebmc-server-monitor@*
-    rm -rf /run/casebmc-server /var/lib/casebmc-server /etc/casebmc-server/.work
+    rm -rf /run/casebmc-server /etc/casebmc-server/.work
+    rm -f /var/lib/casebmc-server/*/last-run.json
+    # Only directories left empty go.
+    rmdir /var/lib/casebmc-server/* /var/lib/casebmc-server >/dev/null 2>&1 || true
 fi
 systemctl daemon-reload >/dev/null 2>&1 || true
 if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then

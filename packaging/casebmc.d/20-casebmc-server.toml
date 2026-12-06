@@ -1,8 +1,7 @@
 # Installed by casebmc-server: casebmcd shows the states of the stacks'
-# monitors on the OLED, in `casebmc status` and in its metrics.
+# monitors on the OLED, in `casebmc status` and in its metrics. Each state
+# says how long it stays fresh (stale_after), so nothing else is needed here.
 # To change it, put a file of the same name in /etc/casebmc/casebmc.d/ (it
 # replaces this one) or set services.dirs in a later drop-in.
 [services]
 dirs = ["/run/casebmc-server"]
-# Longer than a monitor's interval (10 s) plus its slowest on_down (90 s).
-stale_after = 120

@@ -1,4 +1,4 @@
-//! The systemd units of a stack. `install` writes them into
+//! The systemd unit files of a stack. `install` writes them into
 //! `/etc/systemd/system` from the `stack.toml`:
 //!
 //! - `casebmc-server-stack@<name>.service`: compose (`up` / `down`), local
@@ -10,9 +10,9 @@
 
 use crate::paths::PROGRAM;
 use crate::stack::{self, Mode, Stack};
-use crate::util::{atomic_write, output_of};
+use crate::systemd::Target;
+use crate::util::atomic_write;
 use std::path::Path;
-use std::process::Command;
 
 const DOC: &str = "https://github.com/n3dypop/casebmc-server";
 
@@ -31,46 +31,6 @@ pub fn monitor_unit(name: &str) -> String {
 /// Every unit file a stack may have.
 pub fn all_units(name: &str) -> [String; 3] {
     [stack_unit(name), timer_unit(name), monitor_unit(name)]
-}
-
-/// A unit, of the system or of a user's manager.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Target {
-    System(String),
-    User { user: String, unit: String },
-}
-
-impl Target {
-    pub fn unit(&self) -> &str {
-        match self {
-            Target::System(u) | Target::User { unit: u, .. } => u,
-        }
-    }
-
-    /// `systemctl <args> <unit>`, with `--user -M <user>@` for a user's unit.
-    pub fn systemctl(&self, args: &[&str]) -> Command {
-        let mut c = Command::new("systemctl");
-        if let Target::User { user, .. } = self {
-            c.arg("--user").arg("-M").arg(format!("{}@", user));
-        }
-        c.args(args).arg(self.unit());
-        c
-    }
-
-    pub fn show(&self, property: &str) -> String {
-        output_of(self.systemctl(&["show", "-P", property]))
-    }
-
-    pub fn is_active(&self) -> bool {
-        matches!(self.show("ActiveState").as_str(), "active" | "reloading" | "activating")
-    }
-
-    pub fn describe(&self) -> String {
-        match self {
-            Target::System(u) => u.clone(),
-            Target::User { user, unit } => format!("{} (user {})", unit, user),
-        }
-    }
 }
 
 /// What starting the stack starts: its service, its timer, or the existing
@@ -116,9 +76,11 @@ pub fn render(s: &Stack) -> Vec<(String, String)> {
                     "{head}[Unit]\nDescription={desc} (casebmc-server)\nDocumentation={DOC}\n\
                      # Wants, not Requires: Docker restarting (an upgrade, with live-restore) does not stop the stack.\n\
                      Wants=docker.service network-online.target\nAfter=docker.service containerd.service network-online.target\n\
-                     Wants={mon_u}\n\n[Service]\nType=oneshot\nRemainAfterExit=yes\n{pre}ExecStart={PROGRAM} _start {n}\n\
-                     # After a stop and after a failed start alike.\nExecStopPost={PROGRAM} _stop {n}\n{reload}\
-                     TimeoutStartSec=5min\nTimeoutStopSec=3min\n\n[Install]\nWantedBy=multi-user.target\n"
+                     Wants={mon_u}\n\n[Service]\nType=oneshot\nRemainAfterExit=yes\n{pre}ExecStart={PROGRAM} _compose-up {n}\n\
+                     # After a stop and after a failed start alike (a failed start is shown as down).\n\
+                     ExecStopPost={PROGRAM} _compose-down {n}\n{reload}\
+                     # Long enough to pull images on an SD card; --wait-timeout bounds the wait for health.\n\
+                     TimeoutStartSec=30min\nTimeoutStopSec=3min\n\n[Install]\nWantedBy=multi-user.target\n"
                 ),
             ));
             format!("BindsTo={stack_u}\nAfter={stack_u} docker.service network-online.target\n")
@@ -129,7 +91,9 @@ pub fn render(s: &Stack) -> Vec<(String, String)> {
                 format!(
                     "{head}[Unit]\nDescription={desc} (casebmc-server)\nDocumentation={DOC}\n\
                      Wants=network-online.target\nAfter=network-online.target\nWants={mon_u}\n\n\
-                     [Service]\nType=exec\n{user}{pre}ExecStart={PROGRAM} _exec {n}\n{reload}Restart=on-failure\nRestartSec=5\n\n\
+                     [Service]\nType=exec\n{user}{pre}ExecStart={PROGRAM} _exec {n}\n\
+                     # A failed start is shown as down.\nExecStopPost=+{PROGRAM} _stopped {n}\n\
+                     {reload}Restart=on-failure\nRestartSec=5\n\n\
                      [Install]\nWantedBy=multi-user.target\n"
                 ),
             ));
@@ -170,7 +134,7 @@ pub fn render(s: &Stack) -> Vec<(String, String)> {
              [Service]\nExecStart={PROGRAM} _monitor {n}\n\
              # Whether the stack stopped, the host shuts down or the monitor failed, on_down runs;\n\
              # a restart of the monitor alone while the stack is up hands over without it.\n\
-             ExecStopPost={PROGRAM} _monitor-stop {n}\nRestart=always\nRestartSec=5\nTimeoutStopSec=90\n{install}"
+             ExecStopPost={PROGRAM} _monitor-stop {n}\nRestart=always\nRestartSec=5\nTimeoutStopSec=2min\n{install}"
         ),
     ));
     out
@@ -216,16 +180,6 @@ pub fn remove(dir: &Path, name: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-pub fn systemctl(args: &[&str]) -> Command {
-    let mut c = Command::new("systemctl");
-    c.args(args);
-    c
-}
-
-pub fn daemon_reload() -> Result<(), String> {
-    crate::util::run_shown(systemctl(&["daemon-reload"]), "systemctl daemon-reload")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -245,7 +199,10 @@ mod tests {
         assert_eq!(f.len(), 2);
         let s = file(&f, "casebmc-server-stack@web.service");
         assert!(s.contains("Description=Web 100%% (casebmc-server)\n"));
-        assert!(s.contains("ExecStartPre=+/usr/sbin/casebmc-server _before-start web\nExecStart=/usr/sbin/casebmc-server _start web\n"));
+        assert!(
+            s.contains("ExecStartPre=+/usr/sbin/casebmc-server _before-start web\nExecStart=/usr/sbin/casebmc-server _compose-up web\n")
+        );
+        assert!(s.contains("ExecStopPost=/usr/sbin/casebmc-server _compose-down web\n"));
         assert!(s.contains("ExecReload=+/usr/sbin/casebmc-server _reload web\n"));
         assert!(s.contains("Wants=casebmc-server-monitor@web.service\n") && s.contains("WantedBy=multi-user.target"));
         let m = file(&f, "casebmc-server-monitor@web.service");
@@ -257,7 +214,8 @@ mod tests {
     fn local_schedule_and_unit() {
         let f = render(&stack("kind = \"local\"\nexec = \"bin/run\"\nuser = \"pi\""));
         let s = file(&f, "casebmc-server-stack@web.service");
-        assert!(s.contains("Type=exec\nUser=pi\nExecStart=/usr/sbin/casebmc-server _exec web\nRestart=on-failure\n"));
+        assert!(s.contains("Type=exec\nUser=pi\nExecStart=/usr/sbin/casebmc-server _exec web\n"));
+        assert!(s.contains("\nExecStopPost=+/usr/sbin/casebmc-server _stopped web\nRestart=on-failure\n"));
         assert!(!s.contains("ExecStartPre"));
 
         let f = render(&stack("kind = \"local\"\nexec = \"bin/run\"\nschedule = \"04:00\""));
@@ -273,11 +231,8 @@ mod tests {
         assert_eq!(f.len(), 1);
         let m = file(&f, "casebmc-server-monitor@web.service");
         assert!(m.contains("After=tailscaled.service network-online.target\n") && m.ends_with("[Install]\nWantedBy=multi-user.target\n"));
-        let s = stack("kind = \"local\"\nunit = \"rex.socket\"\nuser = \"pi\"");
-        assert_eq!(main_target(&s), Target::User { user: "pi".into(), unit: "rex.socket".into() });
-        let c = main_target(&s).systemctl(&["is-active"]);
-        let args: Vec<_> = c.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
-        assert_eq!(args, ["--user", "-M", "pi@", "is-active", "rex.socket"]);
+        let s = stack("kind = \"local\"\nunit = \"app.socket\"\nuser = \"pi\"");
+        assert_eq!(main_target(&s), Target::User { user: "pi".into(), unit: "app.socket".into() });
     }
 
     #[test]

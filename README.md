@@ -61,10 +61,18 @@ scripts/stack-push myserver web
 
 `stack-push` runs `sudo casebmc-server install web` on the server, which
 checks the stack, puts it in `/etc/casebmc-server/stacks/web/`, writes its
-systemd units and says what changed. A new stack runs its `setup` and
-starts. A stack already there keeps running; `install` says whether
-`restart` or `reload` applies the change. Files are updated in place, so a
-container that mounts a directory of the stack sees the new files.
+systemd units and says what changed. (`STACKS_DIR` points `stack-push` at
+stacks elsewhere.) A new stack runs its `setup` and starts. A stack already
+there keeps running: a change of its monitor's settings applies at once
+(the monitor restarts, without `on_down`), and `install` says whether
+`restart` or `reload` applies the rest; a schedule's next run uses it.
+
+The server's copy becomes the copy sent: files the stack sent no longer
+has are removed. Files are updated in place and directories keep their
+identity, so a container that mounts a directory of the stack sees the new
+files. Mount directories, not single files: a changed file is a new file,
+which a single-file mount does not see until the container is created
+again.
 
 Everything a stack needs is in its directory: `compose.yaml`, scripts in
 `bin/` (made executable), configuration files. Secrets are not: they live
@@ -84,7 +92,7 @@ unit = "tailscaled.service"  # a unit that is already there
 user = "pi"                  # exec runs as this user; with unit, a user's unit
 
 setup = "bin/setup"          # once, when the stack is first installed
-before_start = "bin/env"     # before starting; failing stops the start
+before_start = "bin/env"     # before starting (not with unit); failing stops the start
 reload = "bin/reload"        # casebmc-server reload <name>
 check = "bin/probe"          # the monitor's check: exit 0 is healthy
 on_up = "bin/announce"       # when the monitor finds it up
@@ -108,11 +116,19 @@ Commands run with `sh -c` in the stack's directory, as root (`exec` as
 | `STATE_DIR` | `/var/lib/casebmc-server/<name>/data`, kept across reboots, owned by `user` |
 | `ENV_FILE` | `/run/casebmc-server/env/<name>.env`: written by `before_start`, given to Compose as `--env-file` |
 
+`SECRETS_DIR` and `ENV_FILE` are root's: an `exec` run as `user` cannot
+read them (give it what it needs in `STATE_DIR` from `before_start`).
+`user` must exist on the server; `install` refuses the stack otherwise.
+
 `schedule` is `HH:MM` (every day) or a systemd calendar event (`Mon 03:00`).
 
-Without `check`, the monitor checks by kind: every container running (and
-healthy, if it has a health check); the unit active; the last scheduled run
-succeeded. Compose stacks also go down at once when a container stops.
+Without `check`, the monitor checks by kind: every container of the
+project's services running (and healthy, if it has a health check); the
+unit active; the last scheduled run succeeded. Compose stacks also go down
+at once when a container stops, so a stack with a container that is meant
+to end (an init or one-shot service) needs a `check` of its own. A start
+or a stop that fails (a program that ends with an error when stopped)
+shows as down until the next start.
 
 At start the monitor runs `on_down` once and counts the stack as down until
 `up_after` checks pass, so `on_up` / `on_down` can switch something that
@@ -132,9 +148,9 @@ echo "queries=$(get-count)"
 echo "version=1.2.3"
 ```
 
-Keys are 1-32 of `a-z`, `0-9`, `_`; a value written as a decimal number is
-a number (for bars and formats), anything else text (at most 64
-characters); at most 16 values. Other lines are passed over and logged
+Keys are 1-32 of `a-z`, `0-9`, `_`; a value written the way a number is
+(`12`, `-3.5`) is a number, for bars and formats, and anything else text
+(`007`, `1.10`, `1.2.3`; at most 64 characters); at most 16 values. Other lines are passed over and logged
 once. When `info` fails, the stack has no values until it works again;
 a stopped stack has none.
 
@@ -168,7 +184,7 @@ sudo install -m 600 /dev/stdin /etc/casebmc-server/secrets/web/api-token
 ## Commands
 
 ```
-casebmc-server list                    every stack: kind, running, the monitor's state
+casebmc-server list                    every stack: mode, running, the monitor's state
 casebmc-server status <name>
 casebmc-server start|stop|restart|reload <name>   (stop a critical stack with --force)
 casebmc-server logs <name> [--monitor] [-f ...]
@@ -182,7 +198,8 @@ casebmc-server doctor                  check the host; changes nothing
 
 `start` and `stop` also decide whether the stack starts at boot. A unit
 stack's `stop` stops (and disables) its unit; `remove` leaves the unit
-running and only stops watching it.
+running and only stops watching it. A stack whose `stack.toml` no longer
+loads is removed with `--force`.
 
 ## The daily upgrade
 
@@ -197,6 +214,9 @@ upgrading. It is in the package too:
 sudo casebmc-server install os-update --dir /usr/share/casebmc-server/stacks/os-update
 ```
 
+Removing the stack leaves unattended-upgrades off: delete
+`/etc/apt/apt.conf.d/52casebmc-server-os-update` to have it back.
+
 ## Files
 
 | Path | |
@@ -206,7 +226,10 @@ sudo casebmc-server install os-update --dir /usr/share/casebmc-server/stacks/os-
 | `/etc/systemd/system/casebmc-server-stack@<name>.service`, `.timer` | written by `install` |
 | `/etc/systemd/system/casebmc-server-monitor@<name>.service` | the monitor |
 | `/run/casebmc-server/<name>.json` | the monitor's state (casebmc reads it) |
-| `/var/lib/casebmc-server/<name>/` | `STATE_DIR` and the last scheduled run |
+| `/var/lib/casebmc-server/<name>/` | `STATE_DIR` (`data/`) and the last scheduled run |
+
+Purging the package removes the units, the states and the last runs. The
+stacks, their secrets and their `STATE_DIR` stay.
 
 ## From casebmc-server 0.x
 
@@ -217,6 +240,20 @@ of a stack of the same name takes it over: the old units stop without
 one was. `hooks/pre-start` becomes `before_start`, `hooks/reload`
 `reload`, and `monitor.conf`'s keys the same keys in `stack.toml`. The
 daily upgrade (`host.upgrade`) is the `os-update` stack.
+
+## Development
+
+casebmc-server builds and runs on Linux only. `cargo test` needs nothing
+more; `sudo sh tests/integration.sh` runs a stack of each kind through
+systemd and Docker, with the program installed in `/usr/sbin` (CI does
+both). `stack-push` needs a POSIX shell, ssh and tar.
+
+The code, in `src/`: `cli` (the commands), `stack` (`stack.toml`),
+`install`, `units` (the systemd units), `commands`, `steps` (what the
+units run), `monitor`, `state` (the file casebmc reads), `doctor`, and
+`docker`, `systemd` and `util` underneath. The monitor talks to Docker's
+API on its socket; systemd, Docker Compose and the stacks' commands are
+run as programs.
 
 ## License
 

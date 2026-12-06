@@ -2,10 +2,18 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// The longest `message` of an [`Outcome`]: casebmc shows at most this
+/// much of a state's `detail`.
+pub const MAX_MESSAGE_CHARS: usize = 128;
+/// How much of a command's output is kept; the rest is read and dropped.
+const MAX_OUTPUT: u64 = 1 << 20;
 
 pub fn unix_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
@@ -82,7 +90,7 @@ pub fn make_dir(dir: &Path, mode: u32) -> io::Result<()> {
 }
 
 /// What a command did: success, its last line of output (for logs and the
-/// state's `detail`) and its standard output.
+/// state's `detail`, at most `MAX_MESSAGE_CHARS`) and its standard output.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Outcome {
     pub ok: bool,
@@ -90,8 +98,40 @@ pub struct Outcome {
     pub stdout: String,
 }
 
-/// Runs a command with its output captured, killing it (and everything it
-/// started) after `timeout`.
+/// Waits for `child` until `timeout`: on its pidfd (no polling), or in
+/// 50 ms steps where the kernel has none. `None` when the time ran out.
+fn wait_timeout(child: &mut Child, timeout: Duration) -> Option<ExitStatus> {
+    // SAFETY: pidfd_open takes a pid and flags; a negative result is an error.
+    let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id() as libc::pid_t, 0) } as i32;
+    // SAFETY: raw is a new file descriptor that nothing else owns.
+    let pidfd = (raw >= 0).then(|| unsafe { OwnedFd::from_raw_fd(raw) });
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(s)) => return Some(s),
+            Ok(None) => {}
+            Err(_) => return None,
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        match &pidfd {
+            Some(fd) => {
+                use std::os::fd::AsRawFd;
+                let mut p = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+                // SAFETY: p is valid for the call.
+                unsafe { libc::poll(&mut p, 1, left.as_millis().min(i32::MAX as u128) as i32) };
+            }
+            None => std::thread::sleep(left.min(Duration::from_millis(50))),
+        }
+    }
+}
+
+/// Runs a command with its output captured. It runs in a process group of
+/// its own, which is killed when the command ends or after `timeout`:
+/// nothing it started stays behind, and nothing left holding its output
+/// keeps the caller waiting.
 pub fn run_captured(mut cmd: Command, timeout: Duration) -> Outcome {
     use std::os::unix::process::CommandExt;
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
@@ -99,33 +139,40 @@ pub fn run_captured(mut cmd: Command, timeout: Duration) -> Outcome {
         Ok(c) => c,
         Err(e) => return Outcome { ok: false, message: format!("cannot run: {}", e), stdout: String::new() },
     };
-    let read = |r: Option<Box<dyn Read + Send>>| {
+    let (tx, rx) = mpsc::channel();
+    let readers: [Option<Box<dyn Read + Send>>; 2] = [
+        child.stdout.take().map(|r| Box::new(r) as Box<dyn Read + Send>),
+        child.stderr.take().map(|r| Box::new(r) as Box<dyn Read + Send>),
+    ];
+    for (i, r) in readers.into_iter().enumerate() {
+        let tx = tx.clone();
         std::thread::spawn(move || {
             let mut buf = Vec::new();
-            if let Some(r) = r {
-                let _ = r.take(1 << 20).read_to_end(&mut buf);
+            if let Some(mut r) = r {
+                let _ = (&mut r).take(MAX_OUTPUT).read_to_end(&mut buf);
+                let _ = io::copy(&mut r, &mut io::sink());
             }
-            buf
-        })
-    };
-    let out = read(child.stdout.take().map(|r| Box::new(r) as Box<dyn Read + Send>));
-    let err = read(child.stderr.take().map(|r| Box::new(r) as Box<dyn Read + Send>));
-    let start = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break Some(s),
-            Ok(None) if start.elapsed() < timeout => std::thread::sleep(Duration::from_millis(50)),
-            Ok(None) | Err(_) => {
-                // SAFETY: kill(2) on the process group the child leads.
-                unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
-                let _ = child.wait();
-                break None;
-            }
+            let _ = tx.send((i, buf));
+        });
+    }
+    drop(tx);
+    let status = wait_timeout(&mut child, timeout);
+    // SAFETY: kill(2) on the process group the child leads.
+    unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+    if status.is_none() {
+        let _ = child.wait();
+    }
+    // A process that left the group (setsid) may still hold the pipes.
+    let mut out = [Vec::new(), Vec::new()];
+    for _ in 0..2 {
+        match rx.recv_timeout(Duration::from_secs(1)) {
+            Ok((i, buf)) => out[i] = buf,
+            Err(_) => break,
         }
-    };
-    let stdout = String::from_utf8_lossy(&out.join().unwrap_or_default()).into_owned();
-    let text = format!("{}\n{}", stdout, String::from_utf8_lossy(&err.join().unwrap_or_default()));
-    let last = text.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("").to_string();
+    }
+    let stdout = String::from_utf8_lossy(&out[0]).into_owned();
+    let text = format!("{}\n{}", stdout, String::from_utf8_lossy(&out[1]));
+    let last: String = text.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("").chars().take(MAX_MESSAGE_CHARS).collect();
     let (ok, message) = match status {
         None => (false, "timed out".into()),
         Some(s) if s.success() => (true, last),
@@ -145,6 +192,11 @@ pub fn run_shown(mut cmd: Command, what: &str) -> Result<(), String> {
     }
 }
 
+/// Runs a command without its input and error output; whether it succeeded.
+pub fn run_quiet(mut cmd: Command) -> bool {
+    cmd.stdin(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+}
+
 /// The output of a command, trimmed, or empty when it fails to run.
 pub fn output_of(mut cmd: Command) -> String {
     cmd.stdin(Stdio::null())
@@ -157,6 +209,12 @@ pub fn output_of(mut cmd: Command) -> String {
 pub fn is_root() -> bool {
     // SAFETY: geteuid has no preconditions.
     unsafe { libc::geteuid() == 0 }
+}
+
+/// Whether standard input is a terminal.
+pub fn stdin_is_tty() -> bool {
+    // SAFETY: isatty has no preconditions.
+    unsafe { libc::isatty(0) == 1 }
 }
 
 /// Whether `prog` is found in `PATH`.
@@ -180,21 +238,34 @@ pub fn user_ids(user: &str) -> Option<(u32, u32)> {
 mod tests {
     use super::*;
 
+    fn sh(script: &str) -> Command {
+        let mut c = Command::new("sh");
+        c.args(["-c", script]);
+        c
+    }
+
     #[test]
     fn captured_commands_and_timeouts() {
-        let mut c = Command::new("sh");
-        c.args(["-c", "echo one; echo two >&2; exit 0"]);
-        assert_eq!(run_captured(c, Duration::from_secs(5)), Outcome { ok: true, message: "two".into(), stdout: "one\n".into() });
-        let mut c = Command::new("sh");
-        c.args(["-c", "exit 3"]);
-        assert_eq!(run_captured(c, Duration::from_secs(5)).message, "exit status 3");
+        assert_eq!(
+            run_captured(sh("echo one; echo two >&2; exit 0"), Duration::from_secs(5)),
+            Outcome { ok: true, message: "two".into(), stdout: "one\n".into() }
+        );
+        assert_eq!(run_captured(sh("exit 3"), Duration::from_secs(5)).message, "exit status 3");
         // The timeout kills the whole group, children included.
-        let mut c = Command::new("sh");
-        c.args(["-c", "sleep 30 & sleep 30"]);
         let t = Instant::now();
-        assert_eq!(run_captured(c, Duration::from_millis(300)).message, "timed out");
+        assert_eq!(run_captured(sh("sleep 30 & sleep 30"), Duration::from_millis(300)).message, "timed out");
         assert!(t.elapsed() < Duration::from_secs(5));
         assert!(!run_captured(Command::new("/nonexistent/x"), Duration::from_secs(1)).ok);
+        // Something left running in the background neither holds us up nor stays.
+        let t = Instant::now();
+        let o = run_captured(sh("sleep 30 & echo done"), Duration::from_secs(10));
+        assert!(o.ok && o.message == "done" && t.elapsed() < Duration::from_secs(5), "{:?}", o);
+        // Output past the limit is dropped, not left blocking the command.
+        let o = run_captured(sh("head -c 3000000 /dev/zero | tr '\\0' x; echo; echo end"), Duration::from_secs(10));
+        assert!(o.ok && o.stdout.len() == MAX_OUTPUT as usize, "{}", o.message);
+        // One long line is cut for `detail`.
+        let o = run_captured(sh("printf '%0500d\\n' 1"), Duration::from_secs(5));
+        assert_eq!(o.message.chars().count(), MAX_MESSAGE_CHARS);
     }
 
     #[test]

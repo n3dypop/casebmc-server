@@ -1,7 +1,6 @@
 //! The monitor of one stack (`casebmc-server-monitor@<name>.service`):
-//! checks the stack, runs `on_up` / `on_down` when its state changes and
-//! writes the state where casebmc reads it (`/run/casebmc-server/<name>.json`,
-//! casebmc's services format).
+//! checks the stack, runs `on_up` / `on_down` when its state changes, runs
+//! `info`, and writes the state where casebmc reads it ([`crate::state`]).
 //!
 //! States: `starting` (just started, no verdict yet), `up`, `down`,
 //! `stopping` (the monitor is ending) and `stopped` (ended with the stack).
@@ -11,98 +10,56 @@
 //! - `up_after` passing checks in a row make it up and run `on_up`.
 //! - `down_after` failing checks in a row make it down and run `on_down`
 //!   (retried at the next check when it fails).
-//! - Compose: a container of the stack exiting (`die`), stopped, running out
-//!   of memory or paused makes it down at once. A signal alone (`kill`, such
-//!   as a SIGHUP that makes a server re-read its settings) does not.
+//! - Compose: a container of the stack exiting, stopped, running out of
+//!   memory or paused makes it down at once ([`docker::STOP_EVENTS`]).
 //! - When the monitor ends (the stack stopping, shutdown, or the monitor
 //!   failing), `on_down` runs. The state left is `stopped` when the stack
 //!   was stopped, `down` when the monitor or the stack failed.
 //! - The one exception is a restart of the monitor alone (`systemctl
-//!   restart`, or a package upgrade) while the stack keeps running and the
-//!   state is `up`: the old monitor hands over without `on_down`, and the
-//!   new one, started within `HANDOVER_WINDOW`, begins `up`.
+//!   restart`, a package upgrade, `install` with new settings) while the
+//!   stack keeps running and the state is `up`: the old monitor hands over
+//!   without `on_down`, and the new one, started within `HANDOVER_WINDOW`,
+//!   begins `up`.
 //!
-//! The check is `check` when set, else by kind: compose, every container
-//! running (and healthy, if it has a health check); local and unit, the
+//! The check is `check` when set, else by mode: compose, every container
+//! running (and healthy, if it has a health check); exec and unit, the
 //! unit active; schedule, the last run succeeded.
 //!
 //! After each check the monitor runs `info`, when set, and puts what it
 //! prints (`key=value` lines, see [`parse_values`]) in the state as
 //! `values`, for casebmc's OLED pages. A failing `info` leaves no values.
 
+use crate::docker::{self, Container};
 use crate::paths::Paths;
-use crate::stack::{Mode, Stack};
-use crate::units::{self, Target};
-use crate::util::{atomic_write, local_datetime, local_minute, make_dir, run_captured, unix_secs};
+use crate::stack::{Mode, Spec, Stack};
+use crate::state::{self, State};
+use crate::systemd::{self, Target};
+use crate::units;
+use crate::util::{local_minute, run_captured, unix_secs, Outcome};
 use serde_json::{json, Map, Value};
-use std::io::{BufRead, BufReader};
-use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-/// Docker events that make a stack down at once.
-/// Not `kill`: Docker sends it for every signal, also those that do not end
-/// the container; one that does is followed by `die`.
-const STOP_ACTIONS: [&str; 4] = ["die", "stop", "oom", "pause"];
 const HOOK_TIMEOUT: Duration = Duration::from_secs(90);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
-const DOCKER_TIMEOUT: Duration = Duration::from_secs(15);
 const INFO_TIMEOUT: Duration = Duration::from_secs(15);
+const DOCKER_TIMEOUT: Duration = Duration::from_secs(15);
+const SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long `on_down` may take, all tries together, when the monitor stops
+/// (the unit's `TimeoutStopSec` is 2 min: above this and the systemctl
+/// calls before it).
+const STOP_BUDGET: Duration = Duration::from_secs(60);
+/// How long after a handover a new monitor may take it over.
+pub const HANDOVER_WINDOW: u64 = 120;
 /// At most this many values from `info` (the first are kept).
 pub const MAX_VALUES: usize = 16;
 /// Longer text values are cut.
 pub const MAX_VALUE_CHARS: usize = 64;
-/// How long after a handover a new monitor may take it over.
-pub const HANDOVER_WINDOW: u64 = 120;
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct Conf {
-    pub check: String,
-    pub on_up: String,
-    pub on_down: String,
-    pub info: String,
-    pub interval: u64,
-    pub up_after: u32,
-    pub down_after: u32,
-    pub restart_after: u32,
-}
-
-impl Default for Conf {
-    fn default() -> Self {
-        Conf {
-            check: String::new(),
-            on_up: String::new(),
-            on_down: String::new(),
-            info: String::new(),
-            interval: 10,
-            up_after: 3,
-            down_after: 2,
-            restart_after: 0,
-        }
-    }
-}
-
-impl Conf {
-    pub fn of(s: &Stack) -> Conf {
-        let t = &s.spec;
-        let text = |v: &Option<String>| v.clone().unwrap_or_default();
-        Conf {
-            check: text(&t.check),
-            on_up: text(&t.on_up),
-            on_down: text(&t.on_down),
-            info: text(&t.info),
-            interval: t.interval,
-            up_after: t.up_after,
-            down_after: t.down_after,
-            restart_after: t.restart_after,
-        }
-    }
-
-    /// How long casebmc keeps the state fresh: two checks and the slowest
-    /// `on_down`, at least casebmc-server's 120 s.
-    pub fn stale_after(&self) -> u64 {
-        (2 * self.interval + HOOK_TIMEOUT.as_secs() + 30).max(120)
-    }
+/// How long casebmc keeps a state fresh: the longest gap between two
+/// writes (two intervals, a check, `info` and a hook), plus a margin.
+pub fn stale_after(spec: &Spec) -> u64 {
+    2 * spec.interval + (CHECK_TIMEOUT + INFO_TIMEOUT + HOOK_TIMEOUT).as_secs() + 30
 }
 
 /// The result of one check.
@@ -114,39 +71,49 @@ pub enum Check {
     Wait(String),
 }
 
-fn field<'a>(r: &[&'a str], i: usize) -> &'a str {
-    r.get(i).copied().unwrap_or("")
-}
-
-/// The default check of a compose stack, from
-/// `docker ps --format '{{.Names}}\t{{.State}}\t{{.Status}}'`.
-pub fn judge_containers(ps: &str) -> Check {
-    let rows: Vec<Vec<&str>> = ps.lines().filter(|l| !l.trim().is_empty()).map(|l| l.split('\t').collect()).collect();
-    if rows.is_empty() {
+/// The default check of a compose stack.
+pub fn judge_containers(list: &[Container]) -> Check {
+    if list.is_empty() {
         return Check::Fail("no containers".into());
     }
-    let bad: Vec<String> = rows
+    let bad: Vec<String> = list
         .iter()
-        .filter(|r| field(r, 1) != "running" || field(r, 2).contains("(unhealthy)"))
-        .map(|r| format!("{}={}", field(r, 0), field(r, 1)))
+        .filter(|c| c.state != "running" || c.status.contains("(unhealthy)"))
+        .map(|c| format!("{}={}", c.name, c.state))
         .collect();
     if !bad.is_empty() {
         return Check::Fail(bad.join(", "));
     }
-    let starting: Vec<&str> = rows.iter().filter(|r| field(r, 2).contains("(health: starting)")).map(|r| field(r, 0)).collect();
+    let starting: Vec<&str> = list.iter().filter(|c| c.status.contains("(health: starting)")).map(|c| c.name.as_str()).collect();
     if !starting.is_empty() {
         return Check::Wait(format!("waiting for health checks: {}", starting.join(", ")));
     }
-    Check::Pass(if rows.len() == 1 { "1 container running".into() } else { format!("{} containers running", rows.len()) })
+    Check::Pass(if list.len() == 1 { "1 container running".into() } else { format!("{} containers running", list.len()) })
 }
 
-/// The default check of a local or unit stack, from the unit's `ActiveState`.
-pub fn judge_unit(unit: &str, active_state: &str) -> Check {
-    match active_state {
-        "active" | "reloading" => Check::Pass(format!("{} active", unit)),
-        "activating" => Check::Wait(format!("{} starting", unit)),
-        "" => Check::Fail(format!("{}: no state", unit)),
-        s => Check::Fail(format!("{} {}", unit, s)),
+/// The default check of an exec or unit stack, from the unit's
+/// `ActiveState` and `SubState`. A unit waiting to be restarted after
+/// failing (`auto-restart`) is down, though systemd calls it activating; an
+/// exec stack (`Type=exec`) is active as soon as its program runs, so
+/// activating is only a wait while `before_start` runs.
+pub fn judge_unit(unit: &str, exec: bool, active: &str, sub: &str) -> Check {
+    match (active, sub) {
+        ("active" | "reloading", _) => Check::Pass(format!("{} active", unit)),
+        ("activating", s) if s.starts_with("auto-restart") => Check::Fail(format!("{} failed, restarting", unit)),
+        ("activating", s) if !exec || s == "start-pre" => Check::Wait(format!("{} starting", unit)),
+        ("", _) => Check::Fail(format!("{}: no state", unit)),
+        (a, s) => Check::Fail(format!("{} {} ({})", unit, a, s)),
+    }
+}
+
+/// The default check of a schedule, from its `last-run.json`.
+pub fn judge_last_run(last: Option<&Value>) -> Check {
+    let Some(v) = last else { return Check::Pass("not run yet".into()) };
+    let when = v["time"].as_u64().map(local_minute).unwrap_or_else(|| "?".into());
+    if v["ok"].as_bool() == Some(true) {
+        Check::Pass(format!("ran {}", when))
+    } else {
+        Check::Fail(format!("failed {}: {}", when, v["result"].as_str().unwrap_or("?")))
     }
 }
 
@@ -155,11 +122,12 @@ pub fn is_value_key(k: &str) -> bool {
     (1..=32).contains(&k.len()) && k.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
-/// Reads what `info` printed: one `key=value` per line. A value written as
-/// a decimal number (`12`, `-3.5`) is a number, anything else text (control
-/// characters become spaces, at most `MAX_VALUE_CHARS`). Empty lines and
-/// lines starting with `#` are passed over; a key seen again keeps its first
-/// value. Returns the values and the lines that were not `key=value`.
+/// Reads what `info` printed: one `key=value` per line. A value is a number
+/// when it reads back the same as one (`12`, `-3.5`; not `007` or `1.10`,
+/// which stay text), anything else text (control characters become spaces,
+/// at most `MAX_VALUE_CHARS`). Empty lines and lines starting with `#` are
+/// passed over; a key seen again keeps its first value. Returns the values
+/// and the lines that were not `key=value`.
 pub fn parse_values(out: &str) -> (Map<String, Value>, Vec<String>) {
     let mut values = Map::new();
     let mut skipped = Vec::new();
@@ -176,56 +144,27 @@ pub fn parse_values(out: &str) -> (Map<String, Value>, Vec<String>) {
         if values.contains_key(k) || values.len() >= MAX_VALUES {
             continue;
         }
-        let numeric = !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.' | b'e' | b'E'));
-        let value = match v.parse::<f64>() {
-            Ok(n) if numeric && n.is_finite() => v.parse::<i64>().map_or_else(|_| json!(n), |i| json!(i)),
-            _ => json!(v.chars().map(|c| if c.is_control() { ' ' } else { c }).take(MAX_VALUE_CHARS).collect::<String>()),
+        let number = match (v.parse::<i64>(), v.parse::<f64>()) {
+            (Ok(i), _) if i.to_string() == v => Some(json!(i)),
+            (_, Ok(f)) if f.is_finite() && f.to_string() == v => Some(json!(f)),
+            _ => None,
         };
+        let value = number
+            .unwrap_or_else(|| json!(v.chars().map(|c| if c.is_control() { ' ' } else { c }).take(MAX_VALUE_CHARS).collect::<String>()));
         values.insert(k.to_string(), value);
     }
     (values, skipped)
 }
 
-/// The default check of a schedule, from its `last-run.json`.
-pub fn judge_last_run(last: Option<&Value>) -> Check {
-    let Some(v) = last else { return Check::Pass("not run yet".into()) };
-    let when = v["time"].as_u64().map(local_minute).unwrap_or_else(|| "?".into());
-    if v["ok"].as_bool() == Some(true) {
-        Check::Pass(format!("ran {}", when))
-    } else {
-        Check::Fail(format!("failed {}: {}", when, v["result"].as_str().unwrap_or("?")))
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Word {
-    Starting,
-    Up,
-    Down,
-    Stopping,
-    Stopped,
-}
-
-impl Word {
-    pub fn name(self) -> &'static str {
-        match self {
-            Word::Starting => "starting",
-            Word::Up => "up",
-            Word::Down => "down",
-            Word::Stopping => "stopping",
-            Word::Stopped => "stopped",
-        }
-    }
-}
-
 /// What the monitor knows, without the commands it runs (tested alone).
 #[derive(Debug, Clone)]
 pub struct Tracker {
-    pub state: Word,
+    pub state: State,
     pub since: u64,
     pub ok: u32,
     pub ng: u32,
-    pub last: String,
+    /// The last check's message, or what went wrong.
+    pub detail: String,
     /// Down only as the safe side at start: shown as `starting` until a
     /// verdict.
     pub initial: bool,
@@ -237,7 +176,16 @@ pub struct Tracker {
 
 impl Tracker {
     pub fn new(now: u64) -> Tracker {
-        Tracker { state: Word::Starting, since: now, ok: 0, ng: 0, last: String::new(), initial: true, handover: None, values: Map::new() }
+        Tracker {
+            state: State::Starting,
+            since: now,
+            ok: 0,
+            ng: 0,
+            detail: String::new(),
+            initial: true,
+            handover: None,
+            values: Map::new(),
+        }
     }
 
     /// Begins from the state a previous monitor handed over, if it did so
@@ -248,16 +196,16 @@ impl Tracker {
         if !fresh || prev["state"].as_str() != Some("up") {
             return false;
         }
-        self.state = Word::Up;
+        self.state = State::Up;
         self.initial = false;
         self.since = prev["since"].as_u64().unwrap_or(now);
-        self.last = "taken over from the previous monitor".into();
+        self.detail = "taken over from the previous monitor".into();
         true
     }
 
-    pub fn reported(&self) -> Word {
-        if self.initial && self.state == Word::Down {
-            Word::Starting
+    pub fn reported(&self) -> State {
+        if self.initial && self.state == State::Down {
+            State::Starting
         } else {
             self.state
         }
@@ -265,48 +213,49 @@ impl Tracker {
 
     /// Takes a check's result; returns the state to move to and whether to
     /// restart the stack.
-    pub fn checked(&mut self, c: Check, conf: &Conf) -> (Option<Word>, bool) {
+    pub fn checked(&mut self, c: Check, spec: &Spec) -> (Option<State>, bool) {
         match c {
             Check::Pass(m) => {
                 self.ok += 1;
                 self.ng = 0;
-                self.last = m;
+                self.detail = m;
             }
             Check::Fail(m) => {
                 self.ok = 0;
                 self.ng += 1;
-                self.last = m;
+                self.detail = m;
             }
-            Check::Wait(m) => self.last = m,
+            // Not a pass: up takes passes without a break.
+            Check::Wait(m) => {
+                self.ok = 0;
+                self.detail = m;
+            }
         }
-        if self.ng >= conf.down_after {
+        if self.ng >= spec.down_after {
             self.initial = false;
         }
-        let to = if self.ok >= conf.up_after && self.state != Word::Up {
-            Some(Word::Up)
-        } else if self.ng >= conf.down_after && self.state != Word::Down {
-            Some(Word::Down)
+        let to = if self.ok >= spec.up_after && self.state != State::Up {
+            Some(State::Up)
+        } else if self.ng >= spec.down_after && self.state != State::Down {
+            Some(State::Down)
         } else {
             None
         };
-        let restart = conf.restart_after > 0 && self.ng > 0 && self.ng.is_multiple_of(conf.restart_after);
+        let restart = spec.restart_after > 0 && self.ng > 0 && self.ng.is_multiple_of(spec.restart_after);
         (to, restart)
     }
 
-    /// Takes a Docker event (`<action> <container>`); returns `Down` when it
-    /// stops a container.
-    pub fn event(&mut self, ev: &str) -> Option<Word> {
-        if !STOP_ACTIONS.contains(&ev.split_whitespace().next().unwrap_or("")) {
-            return None;
-        }
+    /// Takes a stop event of a container (`<action> <container>`); returns
+    /// `Down` unless already down.
+    pub fn event(&mut self, ev: &str) -> Option<State> {
         self.ok = 0;
         self.initial = false;
-        self.last = format!("event: {}", ev);
-        (self.state != Word::Down).then_some(Word::Down)
+        self.detail = format!("event: {}", ev);
+        (self.state != State::Down).then_some(State::Down)
     }
 
     /// After the command of a move ran: the move holds only if it succeeded.
-    pub fn moved(&mut self, to: Word, hook_ok: bool, now: u64) {
+    pub fn moved(&mut self, to: State, hook_ok: bool, now: u64) {
         self.initial = false;
         if hook_ok {
             self.state = to;
@@ -324,7 +273,7 @@ impl Tracker {
             "stale_after": stale_after,
             "ok": self.ok,
             "ng": self.ng,
-            "detail": self.last,
+            "detail": self.detail,
         });
         if let Some(t) = self.handover {
             v["handover"] = json!(t);
@@ -340,7 +289,6 @@ impl Tracker {
 struct Monitor<'a> {
     paths: &'a Paths,
     stack: &'a Stack,
-    conf: Conf,
     target: Target,
     t: Tracker,
     /// The last problem with `info` written to the log (written once).
@@ -349,15 +297,67 @@ struct Monitor<'a> {
 
 impl Monitor<'_> {
     fn new<'a>(paths: &'a Paths, stack: &'a Stack, t: Tracker) -> Monitor<'a> {
-        Monitor { paths, stack, conf: Conf::of(stack), target: units::main_target(stack), t, info_note: String::new() }
+        Monitor { paths, stack, target: units::main_target(stack), t, info_note: String::new() }
+    }
+
+    fn save(&self) {
+        let body = self.t.to_json(&self.stack.name, self.stack.label(), stale_after(&self.stack.spec), unix_secs());
+        state::write(self.paths, &self.stack.name, &body);
+    }
+
+    fn sh(&self, script: &str, timeout: Duration) -> Outcome {
+        run_captured(self.stack.sh(self.paths, script), timeout)
+    }
+
+    /// Runs `on_up` or `on_down`; nothing set counts as success. `Err` holds
+    /// what went wrong, for `detail`.
+    fn hook(&self, up: bool, timeout: Duration) -> Result<(), String> {
+        let (key, script) = if up { ("on_up", &self.stack.spec.on_up) } else { ("on_down", &self.stack.spec.on_down) };
+        let Some(script) = script else { return Ok(()) };
+        let o = self.sh(script, timeout);
+        println!("{}: {} ({})", key, if o.ok { "done" } else { "failed" }, o.message);
+        if o.ok {
+            Ok(())
+        } else {
+            Err(format!("{} failed: {}", key, o.message))
+        }
+    }
+
+    fn go(&mut self, to: State, reason: &str) {
+        if to == self.t.state {
+            return;
+        }
+        println!("{} -> {}: {}", self.t.state.name(), to.name(), reason);
+        let r = self.hook(to == State::Up, HOOK_TIMEOUT);
+        self.t.moved(to, r.is_ok(), unix_secs());
+        if let Err(e) = r {
+            self.t.detail = e;
+        }
+        self.save();
+    }
+
+    fn check(&self) -> Check {
+        if let Some(check) = &self.stack.spec.check {
+            let o = self.sh(check, CHECK_TIMEOUT);
+            return if o.ok { Check::Pass(o.message) } else { Check::Fail(o.message) };
+        }
+        match self.stack.mode() {
+            Mode::Compose => match docker::containers(&self.stack.name, DOCKER_TIMEOUT) {
+                Ok(list) => judge_containers(&list),
+                Err(e) => Check::Fail(e),
+            },
+            m @ (Mode::Exec | Mode::Unit) => {
+                let (active, sub) = self.target.states();
+                judge_unit(self.target.unit(), m == Mode::Exec, &active, &sub)
+            }
+            Mode::Schedule => judge_last_run(state::read_json(&self.paths.last_run(&self.stack.name)).as_ref()),
+        }
     }
 
     /// Runs `info` and keeps its values (none when it fails).
     fn info(&mut self) {
-        if self.conf.info.is_empty() {
-            return;
-        }
-        let o = self.sh(&self.conf.info, INFO_TIMEOUT);
+        let Some(info) = &self.stack.spec.info else { return };
+        let o = self.sh(info, INFO_TIMEOUT);
         let (values, skipped) = if o.ok { parse_values(&o.stdout) } else { (Map::new(), Vec::new()) };
         let note = if !o.ok {
             format!("info failed: {}", o.message)
@@ -372,129 +372,64 @@ impl Monitor<'_> {
         self.info_note = note;
         self.t.values = values;
     }
+}
 
-    fn save(&self) {
-        let body = self.t.to_json(&self.stack.name, self.stack.label(), self.conf.stale_after(), unix_secs());
-        write_state(self.paths, &self.stack.name, &body);
-    }
-
-    fn sh(&self, script: &str, timeout: Duration) -> crate::util::Outcome {
-        run_captured(self.stack.sh(self.paths, script), timeout)
-    }
-
-    /// Runs `on_up` or `on_down`; nothing set counts as success.
-    fn hook(&self, up: bool) -> bool {
-        let (key, script) = if up { ("on_up", &self.conf.on_up) } else { ("on_down", &self.conf.on_down) };
-        if script.is_empty() {
-            return true;
-        }
-        let o = self.sh(script, HOOK_TIMEOUT);
-        println!("{}: {} ({})", key, if o.ok { "done" } else { "failed" }, o.message);
-        o.ok
-    }
-
-    fn go(&mut self, to: Word, reason: &str) {
-        if to == self.t.state {
+/// Feeds the stack's container stop events into `tx`, connecting to Docker
+/// again when the stream ends.
+fn watch_events(project: String, tx: mpsc::Sender<String>) {
+    let mut said = false;
+    loop {
+        let mut gone = false;
+        let r = docker::watch(&project, |ev| {
+            gone = tx.send(ev).is_err();
+            !gone
+        });
+        if gone {
             return;
         }
-        println!("{} -> {}: {}", self.t.state.name(), to.name(), reason);
-        let ok = self.hook(to == Word::Up);
-        self.t.moved(to, ok, unix_secs());
-        self.save();
-    }
-
-    fn check(&self) -> Check {
-        if !self.conf.check.is_empty() {
-            let o = self.sh(&self.conf.check, CHECK_TIMEOUT);
-            return if o.ok { Check::Pass(o.message) } else { Check::Fail(o.message) };
-        }
-        match self.stack.mode() {
-            Mode::Compose => {
-                let mut c = Command::new("docker");
-                c.args(["ps", "-a", "--filter", &format!("label=com.docker.compose.project={}", self.stack.name)])
-                    .args(["--format", "{{.Names}}\t{{.State}}\t{{.Status}}"]);
-                let o = run_captured(c, DOCKER_TIMEOUT);
-                if !o.ok {
-                    return Check::Fail(format!("docker ps: {}", o.message));
-                }
-                judge_containers(&o.stdout)
+        if let Err(e) = r {
+            if !said {
+                println!("cannot read Docker's events: {}", e);
+                said = true;
             }
-            Mode::Exec | Mode::Unit => judge_unit(self.target.unit(), &self.target.show("ActiveState")),
-            Mode::Schedule => judge_last_run(read_json(&self.paths.last_run(&self.stack.name)).as_ref()),
-        }
-    }
-}
-
-pub fn write_state(paths: &Paths, name: &str, body: &Value) {
-    let path = paths.state_file(name);
-    let r = make_dir(&paths.run, 0o755).and_then(|_| atomic_write(&path, body.to_string().as_bytes(), 0o644));
-    if let Err(e) = r {
-        println!("cannot write {}: {}", path.display(), e);
-    }
-}
-
-pub fn read_json(path: &std::path::Path) -> Option<Value> {
-    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
-}
-
-pub fn read_state(paths: &Paths, name: &str) -> Option<Value> {
-    read_json(&paths.state_file(name))
-}
-
-/// Feeds the stack's container events into `tx`, reconnecting to Docker
-/// when the stream ends.
-fn watch_events(project: String, tx: mpsc::Sender<String>) {
-    loop {
-        let child = Command::new("docker")
-            .args(["events", "--filter", "type=container"])
-            .args(["--filter", &format!("label=com.docker.compose.project={}", project)])
-            .args(["--format", "{{.Action}} {{.Actor.Attributes.name}}"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .spawn();
-        match child {
-            Ok(mut ch) => {
-                if let Some(out) = ch.stdout.take() {
-                    for line in BufReader::new(out).lines().map_while(Result::ok) {
-                        if tx.send(line.trim().to_string()).is_err() {
-                            let _ = ch.kill();
-                            let _ = ch.wait();
-                            return;
-                        }
-                    }
-                }
-                let _ = ch.wait();
-            }
-            Err(e) => println!("cannot read Docker events: {}", e),
+        } else {
+            said = false;
         }
         std::thread::sleep(Duration::from_secs(5));
     }
 }
 
+/// Loads the stack; when its `stack.toml` no longer loads, the state says
+/// so (for good, see [`crate::state`]).
+fn load(paths: &Paths, name: &str) -> Result<Stack, String> {
+    Stack::load(paths, name).inspect_err(|e| state::write_down(paths, name, e))
+}
+
 /// `ExecStart` of the monitor's unit. Runs until stopped.
 pub fn run(paths: &Paths, name: &str) -> Result<(), String> {
-    let stack = Stack::load(paths, name)?;
+    let stack = load(paths, name)?;
     let mut m = Monitor::new(paths, &stack, Tracker::new(unix_secs()));
-    let interval = Duration::from_secs(m.conf.interval);
+    let interval = Duration::from_secs(stack.spec.interval);
     println!(
         "monitoring {} ({}): {}, every {} s",
         name,
         stack.mode().word(),
-        if m.conf.check.is_empty() { "the default check" } else { &m.conf.check },
-        m.conf.interval
+        stack.spec.check.as_deref().unwrap_or("the default check"),
+        stack.spec.interval
     );
-    let prev = read_state(paths, name).unwrap_or(Value::Null);
+    let prev = state::read(paths, name).unwrap_or(Value::Null);
     if m.t.take_over(&prev, unix_secs()) {
         println!("taken over from the previous monitor: up, no on_down");
         m.save();
     } else {
         m.save();
         // Down to begin with: the safe side.
-        while !m.hook(false) {
+        while let Err(e) = m.hook(false, HOOK_TIMEOUT) {
+            m.t.detail = e;
             m.save();
             std::thread::sleep(interval);
         }
-        m.t.state = Word::Down;
+        m.t.state = State::Down;
         m.save();
     }
     let (tx, rx) = mpsc::channel();
@@ -510,7 +445,7 @@ pub fn run(paths: &Paths, name: &str) -> Result<(), String> {
             Ok(ev) => {
                 if let Some(to) = m.t.event(&ev) {
                     println!("container event: {}", ev);
-                    let reason = m.t.last.clone();
+                    let reason = m.t.detail.clone();
                     m.go(to, &reason);
                 }
                 continue;
@@ -521,14 +456,14 @@ pub fn run(paths: &Paths, name: &str) -> Result<(), String> {
         next_check = Instant::now() + interval;
         let c = m.check();
         m.info();
-        let (to, restart) = m.t.checked(c, &m.conf);
+        let (to, restart) = m.t.checked(c, &stack.spec);
         if let Some(to) = to {
-            let reason = m.t.last.clone();
+            let reason = m.t.detail.clone();
             m.go(to, &reason);
         }
         if restart {
             println!("{} failed checks in a row: restarting {}", m.t.ng, m.target.describe());
-            let _ = m.target.systemctl(&["restart", "--no-block"]).stdin(Stdio::null()).status();
+            m.target.quiet(&["restart", "--no-block"]);
         }
         m.save();
     }
@@ -537,20 +472,18 @@ pub fn run(paths: &Paths, name: &str) -> Result<(), String> {
 /// Why the monitor ended, and the state to leave: `stopped` when the stack
 /// was stopped (or the host shuts down), `down` when the monitor itself or
 /// the stack failed. systemd passes `SERVICE_RESULT` to `ExecStopPost`.
-fn end_reason(target: &Target) -> (Word, String) {
+fn end_reason(target: &Target) -> (State, String) {
     let result = std::env::var("SERVICE_RESULT").unwrap_or_else(|_| "success".into());
     if result != "success" {
-        return (Word::Down, format!("the monitor failed ({})", result));
+        return (State::Down, format!("the monitor failed ({})", result));
     }
-    let mut c = target.systemctl(&["show", "-P", "Result"]);
-    c.stdin(Stdio::null());
-    let o = run_captured(c, Duration::from_secs(10));
+    let o = run_captured(target.systemctl(&["show", "-P", "Result"]), SYSTEMCTL_TIMEOUT);
     if !o.ok {
-        return (Word::Down, format!("cannot read the stack's state ({})", o.message));
+        return (State::Down, format!("cannot read the stack's state ({})", o.message));
     }
     match o.stdout.trim() {
-        "success" | "" => (Word::Stopped, "stopped".into()),
-        r => (Word::Down, format!("{} failed ({})", target.unit(), r)),
+        "success" | "" => (State::Stopped, "stopped".into()),
+        r => (State::Down, format!("{} failed ({})", target.unit(), r)),
     }
 }
 
@@ -576,24 +509,25 @@ fn handing_over(name: &str, target: &Target) -> bool {
     if std::env::var("SERVICE_RESULT").map_or(true, |r| r != "success") {
         return false;
     }
-    let jobs = run_captured(units::systemctl(&["list-jobs", "--no-legend", "--no-pager"]), Duration::from_secs(10));
-    let state = run_captured(target.systemctl(&["show", "-P", "ActiveState"]), Duration::from_secs(10));
+    let jobs = run_captured(systemd::systemctl(&["list-jobs", "--no-legend", "--no-pager"]), SYSTEMCTL_TIMEOUT);
+    let state = run_captured(target.systemctl(&["show", "-P", "ActiveState"]), SYSTEMCTL_TIMEOUT);
     jobs.ok && state.ok && restarting_alone(&jobs.stdout, &units::monitor_unit(name), target.unit(), state.stdout.trim())
 }
 
-/// `ExecStopPost` of the monitor's unit: runs `on_down` (6 tries, 5 s
-/// apart), except when handing over `up` to the next monitor.
+/// `ExecStopPost` of the monitor's unit: runs `on_down` (tried again every
+/// 5 s within `STOP_BUDGET`), except when handing over `up` to the next
+/// monitor.
 pub fn stop(paths: &Paths, name: &str) -> Result<(), String> {
-    let stack = Stack::load(paths, name)?;
+    let stack = load(paths, name)?;
     let target = units::main_target(&stack);
-    let prev = read_state(paths, name);
+    let prev = state::read(paths, name);
     let now = unix_secs();
     if prev.as_ref().and_then(|v| v["state"].as_str()) == Some("up") && handing_over(name, &target) {
         let mut t = Tracker::new(now);
-        t.state = Word::Up;
+        t.state = State::Up;
         t.initial = false;
         t.since = prev.as_ref().and_then(|v| v["since"].as_u64()).unwrap_or(now);
-        t.last = "the monitor is restarting; the stack keeps running".into();
+        t.detail = "the monitor is restarting; the stack keeps running".into();
         t.handover = Some(now);
         Monitor::new(paths, &stack, t).save();
         println!("handing over to the next monitor: up, no on_down");
@@ -601,79 +535,61 @@ pub fn stop(paths: &Paths, name: &str) -> Result<(), String> {
     }
     let mut m = Monitor::new(paths, &stack, Tracker::new(now));
     m.t.initial = false;
-    m.t.state = Word::Stopping;
-    m.t.last = "the monitor is stopping".into();
+    m.t.state = State::Stopping;
+    m.t.detail = "the monitor is stopping".into();
     m.save();
     let (end, why) = end_reason(&target);
-    for i in 0..6 {
-        if i > 0 {
-            std::thread::sleep(Duration::from_secs(5));
+    let deadline = Instant::now() + STOP_BUDGET;
+    let failed = loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match m.hook(false, left.min(HOOK_TIMEOUT)) {
+            Ok(()) => {
+                m.t.state = end;
+                m.t.detail = why;
+                m.save();
+                return Ok(());
+            }
+            Err(e) if deadline.saturating_duration_since(Instant::now()) < Duration::from_secs(6) => break e,
+            Err(_) => std::thread::sleep(Duration::from_secs(5)),
         }
-        if m.hook(false) {
-            m.t.state = end;
-            m.t.last = why;
-            m.save();
-            return Ok(());
-        }
-    }
-    m.t.state = Word::Down;
-    m.t.last = format!("{} (on_down failed)", why);
+    };
+    m.t.state = State::Down;
+    m.t.detail = format!("{} ({})", why, failed);
     m.save();
     Err(format!("on_down of {} failed", name))
-}
-
-/// Marks a state left `up` by another program's monitor (casebmc-server 0.x)
-/// as handed over, so that the new monitor takes it over.
-pub fn hand_over_up(paths: &Paths, name: &str) -> bool {
-    let Some(mut v) = read_state(paths, name) else { return false };
-    if v["state"].as_str() != Some("up") {
-        return false;
-    }
-    let now = unix_secs();
-    v["handover"] = json!(now);
-    v["checked"] = json!(now);
-    write_state(paths, name, &v);
-    true
-}
-
-/// The monitor's state word, `-` if none.
-pub fn state_word(paths: &Paths, name: &str) -> String {
-    read_state(paths, name).and_then(|v| v["state"].as_str().map(String::from)).unwrap_or_else(|| "-".into())
-}
-
-/// One line: the state, since when, the last check.
-pub fn describe(paths: &Paths, name: &str) -> String {
-    match read_state(paths, name) {
-        Some(v) => {
-            let t = |k: &str| v[k].as_u64().map(local_datetime).unwrap_or_else(|| "?".into());
-            format!(
-                "{} (since {}; last check {}: {})",
-                v["state"].as_str().unwrap_or("?"),
-                t("since"),
-                t("checked"),
-                v["detail"].as_str().unwrap_or("")
-            )
-        }
-        None => "no record (the monitor is not running)".into(),
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn spec(toml: &str) -> Spec {
+        Spec::parse(&format!("kind = \"local\"\nexec = \"x\"\n{}", toml)).unwrap()
+    }
+
+    fn c(name: &str, state: &str, status: &str) -> Container {
+        Container { name: name.into(), state: state.into(), status: status.into() }
+    }
+
     #[test]
     fn default_checks() {
-        assert_eq!(judge_containers(""), Check::Fail("no containers".into()));
+        assert_eq!(judge_containers(&[]), Check::Fail("no containers".into()));
         assert_eq!(
-            judge_containers("a\trunning\tUp 2 hours\nb\trunning\tUp 1 hour (healthy)\n"),
+            judge_containers(&[c("a", "running", "Up 2 hours"), c("b", "running", "Up 1 hour (healthy)")]),
             Check::Pass("2 containers running".into())
         );
-        assert_eq!(judge_containers("a\texited\tExited (1)\nb\trunning\tUp (unhealthy)\n"), Check::Fail("a=exited, b=running".into()));
-        assert!(matches!(judge_containers("a\trunning\tUp 3 seconds (health: starting)\n"), Check::Wait(_)));
-        assert_eq!(judge_unit("x.service", "active"), Check::Pass("x.service active".into()));
-        assert!(matches!(judge_unit("x.service", "activating"), Check::Wait(_)));
-        assert_eq!(judge_unit("x.service", "failed"), Check::Fail("x.service failed".into()));
+        assert_eq!(
+            judge_containers(&[c("a", "exited", "Exited (1)"), c("b", "running", "Up (unhealthy)")]),
+            Check::Fail("a=exited, b=running".into())
+        );
+        assert!(matches!(judge_containers(&[c("a", "running", "Up 3 seconds (health: starting)")]), Check::Wait(_)));
+        assert_eq!(judge_unit("x.service", true, "active", "running"), Check::Pass("x.service active".into()));
+        assert!(matches!(judge_unit("x.service", false, "activating", "start"), Check::Wait(_)));
+        assert!(matches!(judge_unit("x.service", true, "activating", "start-pre"), Check::Wait(_)));
+        // Failing and waiting to be restarted is down, whatever the mode.
+        assert!(matches!(judge_unit("x.service", false, "activating", "auto-restart"), Check::Fail(_)));
+        assert!(matches!(judge_unit("x.service", true, "activating", "start"), Check::Fail(_)));
+        assert_eq!(judge_unit("x.service", true, "failed", "failed"), Check::Fail("x.service failed (failed)".into()));
         assert_eq!(judge_last_run(None), Check::Pass("not run yet".into()));
         assert!(matches!(judge_last_run(Some(&json!({"time": 1, "ok": true}))), Check::Pass(m) if m.starts_with("ran ")));
         assert!(
@@ -683,45 +599,42 @@ mod tests {
 
     #[test]
     fn up_and_down_take_runs_of_checks() {
-        let conf = Conf::default();
+        let spec = spec("");
         let mut t = Tracker::new(0);
-        t.state = Word::Down;
-        assert_eq!(t.reported(), Word::Starting);
+        t.state = State::Down;
+        assert_eq!(t.reported(), State::Starting);
         let pass = || Check::Pass("ok".into());
         let fail = || Check::Fail("bad".into());
-        assert_eq!(t.checked(pass(), &conf), (None, false));
-        // A health check still starting does not break the run.
-        assert_eq!(t.checked(Check::Wait("w".into()), &conf), (None, false));
-        assert_eq!(t.checked(pass(), &conf), (None, false));
-        assert_eq!(t.checked(pass(), &conf), (Some(Word::Up), false));
-        t.moved(Word::Up, true, 5);
-        assert_eq!((t.reported(), t.since), (Word::Up, 5));
-        assert_eq!(t.checked(fail(), &conf), (None, false));
-        assert_eq!(t.checked(fail(), &conf), (Some(Word::Down), false));
+        assert_eq!(t.checked(pass(), &spec), (None, false));
+        // A wait (a health check still starting) breaks the run of passes.
+        assert_eq!(t.checked(Check::Wait("w".into()), &spec), (None, false));
+        assert_eq!(t.checked(pass(), &spec), (None, false));
+        assert_eq!(t.checked(pass(), &spec), (None, false));
+        assert_eq!(t.checked(pass(), &spec), (Some(State::Up), false));
+        t.moved(State::Up, true, 5);
+        assert_eq!((t.reported(), t.since), (State::Up, 5));
+        assert_eq!(t.checked(fail(), &spec), (None, false));
+        assert_eq!(t.checked(fail(), &spec), (Some(State::Down), false));
         // on_down failed: still up, and tried again at the next check.
-        t.moved(Word::Down, false, 9);
-        assert_eq!(t.state, Word::Up);
-        assert_eq!(t.checked(fail(), &conf), (Some(Word::Down), false));
+        t.moved(State::Down, false, 9);
+        assert_eq!(t.state, State::Up);
+        assert_eq!(t.checked(fail(), &spec), (Some(State::Down), false));
     }
 
     #[test]
     fn events_and_restarts() {
-        let conf = Conf { restart_after: 2, ..Conf::default() };
+        let spec = spec("restart_after = 2");
         let mut t = Tracker::new(0);
-        t.state = Word::Up;
-        assert_eq!(t.event("start web-1"), None);
-        // A signal alone (a reload by SIGHUP) or an exec ending is no stop.
-        assert_eq!(t.event("kill web-1"), None);
-        assert_eq!(t.event("exec_die web-1"), None);
-        assert_eq!(t.event("die web-1"), Some(Word::Down));
-        assert_eq!(t.last, "event: die web-1");
-        t.moved(Word::Down, true, 1);
-        assert_eq!(t.event("kill web-1"), None);
+        t.state = State::Up;
+        assert_eq!(t.event("die web-1"), Some(State::Down));
+        assert_eq!(t.detail, "event: die web-1");
+        t.moved(State::Down, true, 1);
+        assert_eq!(t.event("stop web-1"), None);
         let fail = || Check::Fail("bad".into());
-        assert_eq!(t.checked(fail(), &conf), (None, false));
-        assert_eq!(t.checked(fail(), &conf), (None, true));
-        assert_eq!(t.checked(fail(), &conf), (None, false));
-        assert_eq!(t.checked(fail(), &conf), (None, true));
+        assert_eq!(t.checked(fail(), &spec), (None, false));
+        assert_eq!(t.checked(fail(), &spec), (None, true));
+        assert_eq!(t.checked(fail(), &spec), (None, false));
+        assert_eq!(t.checked(fail(), &spec), (None, true));
     }
 
     #[test]
@@ -731,33 +644,33 @@ mod tests {
         std::fs::create_dir_all(paths.stack("web")).unwrap();
         std::fs::write(
             paths.stack("web").join("stack.toml"),
-            "kind = \"local\"\nexec = \"x\"\nlabel = \"W\"\ninterval = 300\non_down = \"test \\\"$STACK\\\" = web\"\non_up = \"exit 1\"\n",
+            "kind = \"local\"\nexec = \"x\"\nlabel = \"W\"\ninterval = 300\non_down = \"test \\\"$STACK\\\" = web\"\non_up = \"echo no; exit 1\"\n",
         )
         .unwrap();
         let s = Stack::load(&paths, "web").unwrap();
-        let m = Monitor::new(&paths, &s, Tracker::new(100));
+        let mut m = Monitor::new(&paths, &s, Tracker::new(100));
         m.save();
-        assert_eq!(state_word(&paths, "web"), "starting");
-        assert_eq!(state_word(&paths, "db"), "-");
-        let v = read_state(&paths, "web").unwrap();
-        assert_eq!((v["label"].as_str(), v["stale_after"].as_u64()), (Some("W"), Some(720)));
-        assert!(describe(&paths, "web").starts_with("starting (since "));
-        assert!(describe(&paths, "db").contains("no record"));
-        assert!(m.hook(false));
-        assert!(!m.hook(true));
-        assert_eq!(Conf::default().stale_after(), 140);
-        // Another monitor's up state, handed over.
-        assert!(!hand_over_up(&paths, "web"));
-        write_state(&paths, "web", &json!({"state": "up", "since": 5}));
-        assert!(hand_over_up(&paths, "web"));
-        assert!(Tracker::new(0).take_over(&read_state(&paths, "web").unwrap(), unix_secs()));
+        assert_eq!(state::word(&paths, "web"), "starting");
+        let v = state::read(&paths, "web").unwrap();
+        assert_eq!((v["label"].as_str(), v["stale_after"].as_u64()), (Some("W"), Some(765)));
+        assert!(m.hook(false, HOOK_TIMEOUT).is_ok());
+        assert_eq!(m.hook(true, HOOK_TIMEOUT), Err("on_up failed: no".into()));
+        // A failing on_up shows in detail, and the state stays.
+        m.t.state = State::Down;
+        m.go(State::Up, "checks passed");
+        assert_eq!((m.t.state, m.t.detail.as_str()), (State::Down, "on_up failed: no"));
+        assert_eq!(stale_after(&spec("")), 2 * 10 + 165);
+        // A stack.toml that no longer loads leaves a state saying so.
+        std::fs::write(paths.stack("web").join("stack.toml"), "kind = \"nope\"\n").unwrap();
+        assert!(load(&paths, "web").is_err());
+        assert_eq!(state::word(&paths, "web"), "down");
     }
 
     #[test]
     fn info_values() {
         let (v, skipped) = parse_values(
             "queries=1234\nratio = 12.5\n# a comment\n\nneg=-3\nversion=1.2.3\nip=100.64.0.1\nname=AdGuard\tHome\nempty=\n\
-             queries=9\nBad=1\nno value here\nbig=1e400\nplus=+5\n",
+             queries=9\nBad=1\nno value here\nbig=1e400\nplus=+5\nid=007\nv=1.10\n",
         );
         assert_eq!(v["queries"], json!(1234));
         assert_eq!(v["ratio"], json!(12.5));
@@ -767,7 +680,9 @@ mod tests {
         assert_eq!(v["name"], json!("AdGuard Home"));
         assert_eq!(v["empty"], json!(""));
         assert_eq!(v["big"], json!("1e400"));
-        assert_eq!(v["plus"], json!(5));
+        assert_eq!(v["plus"], json!("+5"));
+        assert_eq!(v["id"], json!("007"));
+        assert_eq!(v["v"], json!("1.10"));
         assert_eq!(skipped, ["Bad=1", "no value here"]);
         let many: String = (0..40).map(|i| format!("k{}={}\n", i, "x".repeat(200))).collect();
         let (v, _) = parse_values(&many);
@@ -780,15 +695,18 @@ mod tests {
         std::fs::create_dir_all(paths.stack("web")).unwrap();
         let toml = "kind = \"local\"\nexec = \"x\"\ninfo = \"echo stack=$STACK; echo n=3\"\n";
         std::fs::write(paths.stack("web").join("stack.toml"), toml).unwrap();
-        let s = Stack::load(&paths, "web").unwrap();
+        let mut s = Stack::load(&paths, "web").unwrap();
         let mut m = Monitor::new(&paths, &s, Tracker::new(100));
         m.info();
         m.save();
-        assert_eq!(read_state(&paths, "web").unwrap()["values"], json!({"stack": "web", "n": 3}));
-        m.conf.info = "echo n=4; exit 1".into();
+        assert_eq!(state::read(&paths, "web").unwrap()["values"], json!({"stack": "web", "n": 3}));
+        let note = m.info_note.clone();
+        assert!(note.is_empty());
+        s.spec.info = Some("echo n=4; exit 1".into());
+        let mut m = Monitor::new(&paths, &s, Tracker::new(100));
         m.info();
         m.save();
-        assert!(read_state(&paths, "web").unwrap().get("values").is_none(), "a failing info leaves no values");
+        assert!(state::read(&paths, "web").unwrap().get("values").is_none(), "a failing info leaves no values");
         assert!(m.info_note.starts_with("info failed"));
     }
 
@@ -817,7 +735,7 @@ mod tests {
         let prev = json!({ "state": "up", "since": 50, "handover": 1000 });
         let mut n = Tracker::new(1010);
         assert!(n.take_over(&prev, 1010));
-        assert_eq!((n.reported(), n.since, n.initial), (Word::Up, 50, false));
+        assert_eq!((n.reported(), n.since, n.initial), (State::Up, 50, false));
         assert!(n.to_json("web", "web", 120, 1010).get("handover").is_none());
         assert!(!Tracker::new(0).take_over(&prev, 1000 + HANDOVER_WINDOW + 1));
         assert!(!Tracker::new(0).take_over(&prev, 999));

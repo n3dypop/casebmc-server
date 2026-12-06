@@ -8,6 +8,8 @@
 # /etc/casebmc-server/stacks/NAME/ and says what changed. sudo may ask for a
 # password. SSH (default ssh) is the ssh command, with options if needed:
 #   SSH="ssh -i ~/.ssh/key" scripts/stack-push pi.local web
+# STACKS_DIR is where the stacks are (default: this repository's stacks/).
+# What is not in the stack sent is removed from the server's copy.
 set -eu
 
 die() {

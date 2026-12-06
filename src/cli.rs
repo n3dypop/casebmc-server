@@ -3,7 +3,7 @@
 use crate::install::{self, Source};
 use crate::paths::Paths;
 use crate::util::is_root;
-use crate::{ctl, doctor, monitor, units};
+use crate::{commands, doctor, monitor, state, steps, systemd};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
@@ -15,14 +15,14 @@ use std::path::PathBuf;
     after_help = "A stack is /etc/casebmc-server/stacks/<name>/ with a stack.toml; stack-push sends one from another machine.\n\
                   Commands that change something need root (sudo is used otherwise)."
 )]
-pub struct Cli {
+struct Cli {
     #[command(subcommand)]
     cmd: Option<Cmd>,
 }
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Every stack: kind, running, the monitor's state.
+    /// Every stack: its mode, whether it runs, the monitor's state.
     List,
     /// A stack: its units, its monitor (and its containers).
     Status { name: String },
@@ -79,16 +79,18 @@ enum Cmd {
     Doctor,
     #[command(name = "_before-start", hide = true)]
     BeforeStart { name: String },
-    #[command(name = "_start", hide = true)]
+    #[command(name = "_compose-up", hide = true)]
     ComposeUp { name: String },
-    #[command(name = "_stop", hide = true)]
+    #[command(name = "_compose-down", hide = true)]
     ComposeDown { name: String },
+    #[command(name = "_stopped", hide = true)]
+    Stopped { name: String },
     #[command(name = "_exec", hide = true)]
     Exec { name: String },
     #[command(name = "_ran", hide = true)]
     Ran { name: String },
     #[command(name = "_reload", hide = true)]
-    DoReload { name: String },
+    ReloadStep { name: String },
     #[command(name = "_monitor", hide = true)]
     Monitor { name: String },
     #[command(name = "_monitor-stop", hide = true)]
@@ -129,8 +131,9 @@ fn run(cli: Cli) -> Result<(), String> {
         Cmd::BeforeStart { .. }
             | Cmd::ComposeUp { .. }
             | Cmd::ComposeDown { .. }
+            | Cmd::Stopped { .. }
             | Cmd::Ran { .. }
-            | Cmd::DoReload { .. }
+            | Cmd::ReloadStep { .. }
             | Cmd::Monitor { .. }
             | Cmd::MonitorStop { .. }
             | Cmd::Regen
@@ -146,17 +149,17 @@ fn run(cli: Cli) -> Result<(), String> {
     }
     match cmd {
         Cmd::List => {
-            print!("{}", ctl::list(&paths));
+            print!("{}", commands::list(&paths));
             Ok(())
         }
-        Cmd::Status { name } => ctl::status(&paths, &name),
-        Cmd::Start { name } => ctl::start(&paths, &name),
-        Cmd::Stop { name, force } => ctl::stop(&paths, &name, force),
-        Cmd::Restart { name } => ctl::restart(&paths, &name),
-        Cmd::Reload { name } => ctl::reload(&paths, &name),
-        Cmd::Logs { name, monitor, args } => ctl::logs(&paths, &name, monitor, &args),
-        Cmd::Run { name } => ctl::run_now(&paths, &name),
-        Cmd::Setup { name } => ctl::setup(&paths, &name),
+        Cmd::Status { name } => commands::status(&paths, &name),
+        Cmd::Start { name } => commands::start(&paths, &name),
+        Cmd::Stop { name, force } => commands::stop(&paths, &name, force),
+        Cmd::Restart { name } => commands::restart(&paths, &name),
+        Cmd::Reload { name } => commands::reload(&paths, &name),
+        Cmd::Logs { name, monitor, args } => commands::logs(&paths, &name, monitor, &args),
+        Cmd::Run { name } => commands::run_now(&paths, &name),
+        Cmd::Setup { name } => commands::setup(&paths, &name),
         Cmd::Install { name, file, dir } => {
             let src = match (file, dir) {
                 (Some(f), _) => Source::File(f),
@@ -165,34 +168,35 @@ fn run(cli: Cli) -> Result<(), String> {
             };
             install::install(&paths, &name, src)
         }
-        Cmd::Remove { name, force, purge } => ctl::remove(&paths, &name, force, purge),
+        Cmd::Remove { name, force, purge } => commands::remove(&paths, &name, force, purge),
         Cmd::Check { dir } => install::check(&paths, dir.as_deref()),
         Cmd::Doctor => match doctor::doctor(&paths) {
             0 => Ok(()),
             n => Err(format!("{} warning{}", n, if n == 1 { "" } else { "s" })),
         },
-        Cmd::BeforeStart { name } => ctl::before_start(&paths, &name),
-        Cmd::ComposeUp { name } => ctl::compose_up(&paths, &name),
-        Cmd::ComposeDown { name } => ctl::compose_down(&paths, &name),
-        Cmd::Exec { name } => ctl::exec(&paths, &name),
-        Cmd::Ran { name } => ctl::ran(&paths, &name),
-        Cmd::DoReload { name } => ctl::do_reload(&paths, &name),
+        Cmd::BeforeStart { name } => steps::before_start(&paths, &name),
+        Cmd::ComposeUp { name } => steps::compose_up(&paths, &name),
+        Cmd::ComposeDown { name } => steps::compose_down(&paths, &name),
+        Cmd::Stopped { name } => steps::stopped(&paths, &name),
+        Cmd::Exec { name } => steps::exec(&paths, &name),
+        Cmd::Ran { name } => steps::ran(&paths, &name),
+        Cmd::ReloadStep { name } => steps::reload(&paths, &name),
         Cmd::Monitor { name } => monitor::run(&paths, &name),
         Cmd::MonitorStop { name } => monitor::stop(&paths, &name),
         Cmd::State { name } => {
-            println!("{}", ctl::state(&paths, &name));
+            println!("{}", state::word(&paths, &name));
             Ok(())
         }
         Cmd::Regen => {
-            let n = ctl::regen(&paths);
+            let n = steps::regen(&paths);
             if n > 0 {
                 println!("casebmc-server: {} unit files written again", n);
-                units::daemon_reload()?;
+                systemd::daemon_reload()?;
             }
             Ok(())
         }
         Cmd::Prerm => {
-            ctl::prerm(&paths);
+            steps::prerm(&paths);
             Ok(())
         }
     }

@@ -40,12 +40,12 @@ OLED. Stacks are written on another machine and sent with stack-push."""
 section = "admin"
 priority = "optional"
 depends = "$auto, systemd"
-recommends = "casebmc, docker-compose-plugin | docker-compose"
+recommends = "casebmc, docker-compose-plugin | docker-compose-v2 | docker-compose, curl | wget, ca-certificates, sudo"
 maintainer-scripts = "packaging/debian/"
 assets = [
     ["target/release/casebmc-server", "usr/sbin/", "755"],
     ["packaging/casebmc-server-update", "usr/sbin/", "755"],
-    ["packaging/20-casebmc-server.toml", "usr/lib/casebmc/casebmc.d/", "644"],
+    ["packaging/casebmc.d/20-casebmc-server.toml", "usr/lib/casebmc/casebmc.d/", "644"],
     ["packaging/tmpfiles.d/casebmc-server.conf", "usr/lib/tmpfiles.d/", "644"],
     ["packaging/docker-daemon.json.example", "usr/share/casebmc-server/", "644"],
     ["stacks/os-update/stack.toml", "usr/share/casebmc-server/stacks/os-update/", "644"],

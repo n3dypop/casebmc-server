@@ -9,23 +9,26 @@
 //! directories are taken; no links, no `..`, no absolute paths.
 //!
 //! A new stack runs its `setup` and starts. A stack already there keeps
-//! running: `install` says what changed and what applies it (restart or
-//! reload). A stack still run by casebmc-server 0.x (`casebmc-stack@`) is
-//! taken over: its old units go, and the new monitor begins `up` when the
-//! old one was.
+//! running: its monitor restarts with new settings at once (handing over
+//! without `on_down`), and `install` says what applies the rest (restart
+//! or reload). A stack still run by casebmc-server 0.x (`casebmc-stack@`)
+//! is taken over: its old units go, and the new monitor begins `up` when
+//! the old one was. (Kept while hosts still have 0.x stacks.)
 
-use crate::ctl;
-use crate::monitor;
+use crate::commands;
 use crate::paths::Paths;
-use crate::stack::{self, Mode, Stack};
-use crate::units::{self, main_target};
-use crate::util::{have, make_dir, random_hex, run_captured};
+use crate::stack::{self, Mode, Spec, Stack};
+use crate::state;
+use crate::steps;
+use crate::systemd;
+use crate::units::{self, main_target, monitor_unit};
+use crate::util::{have, make_dir, random_hex, run_captured, run_quiet, run_shown, stdin_is_tty};
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::Duration;
 
 const MAX_ENTRIES: usize = 2000;
@@ -111,7 +114,7 @@ pub fn read_tar<R: Read>(r: R) -> Result<Vec<Entry>, String> {
             let mut data = Vec::new();
             e.read_to_end(&mut data).map_err(|err| format!("{}: {}", path.display(), err))?;
             out.push(Entry { path, data: Some(data), executable });
-        } else if kind.is_pax_global_extensions() || kind.is_pax_local_extensions() || kind.is_gnu_longname() {
+        } else if kind.is_pax_global_extensions() {
             continue;
         } else {
             return Err(format!("{}: only files and directories are taken (no links)", path.display()));
@@ -338,7 +341,7 @@ fn old_units(name: &str) -> (String, String) {
 fn take_over_old(paths: &Paths, name: &str) -> Result<bool, String> {
     let (old_stack, old_monitor) = old_units(name);
     let link = paths.units.join("multi-user.target.wants").join(&old_stack);
-    let known = ctl::unit_running(&old_stack) || ctl::unit_running(&old_monitor) || fs::symlink_metadata(&link).is_ok();
+    let known = systemd::system(&old_stack).is_active() || systemd::system(&old_monitor).is_active() || fs::symlink_metadata(&link).is_ok();
     if !known {
         return Ok(false);
     }
@@ -346,16 +349,85 @@ fn take_over_old(paths: &Paths, name: &str) -> Result<bool, String> {
         return Err("casebmc-stack (casebmc-server 0.x) is still installed; it cannot be taken over".into());
     }
     println!("{}: taking over from {} (casebmc-server 0.x)", name, old_stack);
-    let was_up = monitor::state_word(paths, name) == "up";
+    let was_up = state::word(paths, name) == "up";
     for u in [&old_monitor, &old_stack] {
-        let _ = units::systemctl(&["stop", u]).stdin(Stdio::null()).stderr(Stdio::null()).status();
-        let _ = units::systemctl(&["reset-failed", u]).stdin(Stdio::null()).stderr(Stdio::null()).status();
+        run_quiet(systemd::systemctl(&["stop", u]));
+        run_quiet(systemd::systemctl(&["reset-failed", u]));
     }
     let _ = fs::remove_file(&link);
-    if was_up && monitor::hand_over_up(paths, name) {
+    if was_up && state::hand_over_up(paths, name) {
         println!("{}: was up; the new monitor goes on from there", name);
     }
     Ok(true)
+}
+
+/// What an update of an installed stack needs, from what changed.
+#[derive(Debug, Default, PartialEq)]
+pub struct Needs {
+    /// The monitor's settings changed: it restarts (handing over, if up).
+    pub monitor: bool,
+    /// The stack itself changed: a restart (or its reload) applies it.
+    pub stack: bool,
+    /// Its reload is enough (only its files changed, not how it runs).
+    pub reload: bool,
+    /// Its setup changed, and may need running again.
+    pub setup: bool,
+}
+
+/// The settings the stack itself runs with: those only the monitor
+/// uses, and `setup`, left out.
+fn own_settings(s: &Spec) -> Spec {
+    Spec {
+        description: String::new(),
+        label: String::new(),
+        setup: None,
+        check: None,
+        on_up: None,
+        on_down: None,
+        info: None,
+        interval: 0,
+        up_after: 0,
+        down_after: 0,
+        restart_after: 0,
+        critical: false,
+        ..s.clone()
+    }
+}
+
+/// Whether casebmc-server runs the stack: its unit (or timer), or for a
+/// unit stack, which only watches its unit, the monitor.
+fn running(s: &Stack) -> bool {
+    match s.mode() {
+        Mode::Unit => systemd::system(&monitor_unit(&s.name)).is_active(),
+        _ => main_target(s).is_active(),
+    }
+}
+
+/// Whether `file` is the script a command starts with (`bin/info` for
+/// `info = "info --x"` or `"bin/info"`).
+fn runs(cmd: &Option<String>, file: &str) -> bool {
+    let first = cmd.as_deref().and_then(|c| c.split_whitespace().next()).unwrap_or("");
+    !first.is_empty() && (file == first || file.strip_prefix("bin/") == Some(first))
+}
+
+pub fn needs(name: &str, old: Option<&Spec>, new: &Spec, ch: &Changes, changed_units: &[String]) -> Needs {
+    let toml_changed = ch.all().any(|f| f == stack::FILE);
+    // A script only the monitor runs is read again at its next run.
+    let monitor_only = |f: &str| {
+        [&new.check, &new.on_up, &new.on_down, &new.info].iter().any(|c| runs(c, f))
+            && ![&new.exec, &new.before_start, &new.reload].iter().any(|c| runs(c, f))
+    };
+    let files_changed = ch.all().any(|f| f != stack::FILE && !monitor_only(f));
+    let settings_changed = toml_changed && old.is_none_or(|o| own_settings(o) != own_settings(new));
+    let units_changed = changed_units.iter().any(|u| *u != monitor_unit(name));
+    let setup_changed = new.setup.is_some() && (old.is_some_and(|o| o.setup != new.setup) || ch.all().any(|f| runs(&new.setup, f)));
+    Needs {
+        monitor: toml_changed || changed_units.contains(&monitor_unit(name)),
+        stack: files_changed || settings_changed || units_changed,
+        // A reload cannot apply how the stack runs, nor a new compose.yaml.
+        reload: new.reload.is_some() && files_changed && !settings_changed && !units_changed && !ch.all().any(|f| f == "compose.yaml"),
+        setup: setup_changed,
+    }
 }
 
 pub fn install(paths: &Paths, name: &str, src: Source) -> Result<(), String> {
@@ -363,6 +435,9 @@ pub fn install(paths: &Paths, name: &str, src: Source) -> Result<(), String> {
         return Err(format!("`{}` is not a stack name (1-32 of a-z, 0-9, _ and -, beginning with a letter or digit)", name));
     }
     let entries = match src {
+        Source::Stdin if stdin_is_tty() => {
+            return Err("install reads a tar on standard input (what stack-push sends); or give --dir or --file".into())
+        }
         Source::Stdin => read_tar(std::io::stdin().lock())?,
         Source::File(p) => read_tar(fs::File::open(&p).map_err(|e| format!("{}: {}", p.display(), e))?)?,
         Source::Dir(p) => read_tree(&p)?,
@@ -373,10 +448,13 @@ pub fn install(paths: &Paths, name: &str, src: Source) -> Result<(), String> {
     let target = paths.stack(name);
     let existed = target.join(stack::FILE).is_file();
     let old = if existed { Stack::from_dir(name, &target).ok() } else { None };
-    let new_main = main_target(&new);
+    // A stack running in another shape (only a unit stack can be: others
+    // are stopped first) starts again in the new one.
+    let mut watch_again = false;
     if existed {
-        let same_shape = old.as_ref().is_some_and(|o| o.mode() == new.mode() && main_target(o) == new_main);
+        let same_shape = old.as_ref().is_some_and(|o| o.mode() == new.mode() && main_target(o) == main_target(&new));
         if !same_shape {
+            watch_again = old.as_ref().is_some_and(running);
             if let Some(o) = &old {
                 if main_target(o).is_active() && o.mode() != Mode::Unit {
                     return Err(format!(
@@ -390,34 +468,34 @@ pub fn install(paths: &Paths, name: &str, src: Source) -> Result<(), String> {
             }
             // Units of the old shape must not stay enabled.
             for u in units::all_units(name) {
-                let _ = units::systemctl(&["disable", "--now", &u]).stdin(Stdio::null()).stderr(Stdio::null()).status();
+                run_quiet(systemd::systemctl(&["disable", "--now", &u]));
             }
         }
     }
     let migrated = take_over_old(paths, name)?;
 
     make_dir(&paths.stacks(), 0o755).map_err(|e| format!("{}: {}", paths.stacks().display(), e))?;
+    steps::make_dirs(paths, &new)?;
     let ch = sync(&tmp.0, &target)?;
     drop(tmp);
     let s = Stack::load(paths, name)?;
-    ctl::make_dirs(paths, &s)?;
     let changed_units = units::write(&paths.units, &s).map_err(|e| format!("writing the units: {}", e))?;
     if !changed_units.is_empty() {
-        units::daemon_reload()?;
+        systemd::daemon_reload()?;
     }
 
     if !existed {
         println!("{}: installed ({}, {} files)", name, s.mode().word(), entries.iter().filter(|e| e.data.is_some()).count());
         if let Some(cmd) = &s.spec.setup {
             println!("{}: setup: {}", name, cmd);
-            crate::util::run_shown(s.sh(paths, cmd), "setup").map_err(|e| {
+            run_shown(s.sh(paths, cmd), "setup").map_err(|e| {
                 format!(
                     "{}; {} is installed but not started: fix it, then `casebmc-server setup {}` and `casebmc-server start {}`",
                     e, name, name, name
                 )
             })?;
         }
-        ctl::start(paths, name)?;
+        commands::start(paths, name)?;
         println!("{}: started", name);
         return Ok(());
     }
@@ -431,31 +509,37 @@ pub fn install(paths: &Paths, name: &str, src: Source) -> Result<(), String> {
         }
     }
     if migrated {
-        ctl::start(paths, name)?;
+        commands::start(paths, name)?;
         println!("{}: started by casebmc-server", name);
         return Ok(());
     }
-    let setup_changed = old.as_ref().is_some_and(|o| o.spec.setup != s.spec.setup)
-        || ch.all().any(|f| s.spec.setup.as_deref().is_some_and(|c| c.contains(f.as_str())));
-    if setup_changed && s.spec.setup.is_some() {
+    if watch_again {
+        commands::start(paths, name)?;
+        println!("{}: started as {}", name, main_target(&s).describe());
+        return Ok(());
+    }
+    let n = needs(name, old.as_ref().map(|o| &o.spec), &s.spec, &ch, &changed_units);
+    if n.setup {
         println!("{}: setup changed; `casebmc-server setup {}` runs it again", name, name);
     }
-    if main_target(&s).is_active() {
-        let hint = if s.spec.reload.is_some() && changed_units.is_empty() && !ch.changed.iter().any(|f| f == stack::FILE) {
-            format!("`casebmc-server reload {}` or `restart {}` applies it", name, name)
+    let monitor = systemd::system(&monitor_unit(name));
+    if n.monitor && monitor.is_active() {
+        if monitor.quiet(&["try-restart"]) {
+            println!("{}: the monitor restarted with the new settings", name);
         } else {
-            format!("`casebmc-server restart {}` applies it", name)
-        };
+            println!("{}: the monitor did not restart (casebmc-server logs {} --monitor)", name, name);
+        }
+    }
+    if !running(&s) {
+        println!("{}: not running; `casebmc-server start {}` starts it", name, name);
+    } else if n.stack {
         match s.mode() {
             Mode::Schedule => println!("{}: the next run uses it", name),
-            Mode::Unit if !changed_units.is_empty() => {
-                let _ = units::systemctl(&["try-restart", &units::monitor_unit(name)]).stdin(Stdio::null()).status();
-                println!("{}: the monitor restarted with the new settings", name);
+            _ if n.reload => {
+                println!("{}: still running the old version; `casebmc-server reload {}` or `restart {}` applies it", name, name, name)
             }
-            _ => println!("{}: still running the old version; {}", name, hint),
+            _ => println!("{}: still running the old version; `casebmc-server restart {}` applies it", name, name),
         }
-    } else {
-        println!("{}: not running; `casebmc-server start {}` starts it", name, name);
     }
     Ok(())
 }
@@ -583,6 +667,44 @@ mod tests {
         assert_eq!(fs::read(b.join("conf")).unwrap(), b"f");
         assert_eq!(fs::read(b.join("keep/y")).unwrap(), b"y");
         assert!(!b.join("bin").exists());
+    }
+
+    #[test]
+    fn what_an_update_needs() {
+        let spec = |t: &str| {
+            Spec::parse(&format!("kind = \"local\"\nexec = \"bin/run\"\nreload = \"bin/reload\"\nsetup = \"setup --x\"\n{}", t)).unwrap()
+        };
+        let ch = |files: &[&str]| Changes { changed: files.iter().map(|f| f.to_string()).collect(), ..Default::default() };
+        let mon = vec![monitor_unit("web")];
+        let both = vec![units::stack_unit("web"), monitor_unit("web")];
+        // Only the monitor's settings: the monitor restarts, the stack needs nothing.
+        assert_eq!(
+            needs("web", Some(&spec("")), &spec("interval = 5\non_up = \"x\""), &ch(&["stack.toml"]), &mon),
+            Needs { monitor: true, ..Default::default() }
+        );
+        // Its files: a reload is enough.
+        assert_eq!(
+            needs("web", Some(&spec("")), &spec(""), &ch(&["conf/a"]), &[]),
+            Needs { stack: true, reload: true, ..Default::default() }
+        );
+        // But not for a new compose.yaml.
+        assert!(!needs("web", Some(&spec("")), &spec(""), &ch(&["compose.yaml"]), &[]).reload);
+        // A script only the monitor runs: nothing (read again at its next run).
+        let info = spec("info = \"info\"\ncheck = \"bin/probe -q\"");
+        assert_eq!(needs("web", Some(&info), &info, &ch(&["bin/info", "bin/probe"]), &[]), Needs::default());
+        // One the stack runs too counts.
+        let shared = spec("check = \"run status\"");
+        assert!(needs("web", Some(&shared), &shared, &ch(&["bin/run"]), &[]).stack);
+        // How it runs: a restart.
+        assert_eq!(
+            needs("web", Some(&spec("")), &spec("user = \"pi\""), &ch(&["stack.toml", "conf/a"]), &both),
+            Needs { monitor: true, stack: true, ..Default::default() }
+        );
+        // Its setup's script, or the setup itself.
+        assert!(needs("web", Some(&spec("")), &spec(""), &ch(&["bin/setup"]), &[]).setup);
+        assert!(!needs("web", Some(&spec("")), &spec(""), &ch(&["bin/setupx"]), &[]).setup);
+        let other = Spec { setup: Some("other".into()), ..spec("") };
+        assert!(needs("web", Some(&spec("")), &other, &ch(&["stack.toml"]), &mon).setup);
     }
 
     #[test]

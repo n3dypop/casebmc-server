@@ -2,36 +2,11 @@
 //! `stack.toml` and every file the stack uses (`compose.yaml`, scripts in
 //! `bin/`, configuration). The name is the directory's.
 //!
-//! `stack.toml`:
-//!
-//! ```toml
-//! kind = "compose"            # or "local"
-//! description = "AdGuard Home"
-//! label = "dns"               # on the OLED (default: the name)
-//!
-//! # kind = "local": one of
-//! exec = "bin/run"            # kept running (restarted when it fails) ...
-//! schedule = "04:00"          # ... or, with schedule, run at these times
-//! unit = "tailscaled.service" # a service that is already there
-//! user = "pi"                 # runs exec as this user; with unit, a user unit
-//!
-//! setup = "bin/setup"         # once, when the stack is first installed
-//! before_start = "bin/env"    # before starting (fails: no start)
-//! reload = "bin/reload"       # `casebmc-server reload`
-//! check = "bin/probe"         # the monitor's check (exit 0: healthy)
-//! on_up = "bin/announce"      # when the monitor finds it up ...
-//! on_down = "bin/withdraw"    # ... and down (also when it stops)
-//! info = "bin/info"           # key=value lines for casebmc, after each check
-//! interval = 10               # seconds between checks
-//! up_after = 3                # passing checks in a row to be up
-//! down_after = 2              # failing checks in a row to be down
-//! restart_after = 0           # restart after this many failing checks (0: never)
-//! critical = false            # stop and remove need --force
-//! ```
-//!
-//! Commands run with `sh -c` in the stack's directory, as root (`exec` as
-//! `user`), with `bin/` first in `PATH` and `STACK`, `STACK_DIR`,
-//! `STACK_USER`, `SECRETS_DIR`, `STATE_DIR` and `ENV_FILE` set.
+//! The README's "stack.toml" section describes every key; [`Spec`] reads
+//! them and [`Spec::problems`] holds the rules. Commands run with `sh -c`
+//! in the stack's directory, as root (`exec` as `user`), with `bin/` first
+//! in `PATH` and `STACK`, `STACK_DIR`, `STACK_USER`, `SECRETS_DIR`,
+//! `STATE_DIR` and `ENV_FILE` set ([`Stack::env`]).
 
 use crate::paths::Paths;
 use serde::Deserialize;
@@ -181,10 +156,15 @@ impl Spec {
         }
         for (k, v) in self.commands() {
             if let Some(c) = v {
-                if c.trim().is_empty() || c.contains('\0') {
+                if c.contains('\0') {
+                    e.push(format!("{} contains a NUL byte", k));
+                } else if c.trim().is_empty() {
                     e.push(format!("{} is empty", k));
                 }
             }
+        }
+        if self.mode() == Mode::Unit && self.before_start.is_some() {
+            e.push("before_start does not go with unit (casebmc-server does not start the unit)".into());
         }
         if self.mode() == Mode::Schedule {
             if self.reload.is_some() {
@@ -383,6 +363,7 @@ mod tests {
         assert_eq!(problems("kind = \"local\"\nexec = \"a\"\nunit = \"b.service\"", false), ["exec and unit cannot both be set"]);
         assert_eq!(problems("kind = \"local\"\nunit = \"b.service\"\nschedule = \"04:00\"", false).len(), 1);
         assert!(problems("kind = \"local\"\nunit = \"rex.socket\"\nuser = \"pi\"\ncritical = true", false).is_empty());
+        assert_eq!(problems("kind = \"local\"\nunit = \"a.service\"\nbefore_start = \"x\"", false).len(), 1);
         assert_eq!(problems("kind = \"local\"\nunit = \"rex\"", false).len(), 1);
         assert_eq!(problems("kind = \"local\"\nunit = \"casebmc-server-stack@x.service\"", false).len(), 1);
         assert_eq!(problems("kind = \"local\"\nexec = \"a\"\nuser = \"Bad\"", false).len(), 1);

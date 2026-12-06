@@ -71,6 +71,16 @@ grep -q "changed html/index.html" "$OUT/install" || fail "install did not report
 [ "$(docker exec demo-app-1 cat /www/index.html)" = changed ] || fail "the container does not see the new file"
 [ "$(state demo)" = up ] || fail "install disturbed the stack"
 
+# A change of the monitor's settings alone: the monitor restarts at once
+# (handing over, no on_down); the stack needs nothing.
+sed -i 's/^down_after = 2$/down_after = 3/' "$OUT/demo2/stack.toml"
+casebmc-server install demo --dir "$OUT/demo2" | tee "$OUT/install" >&2
+grep -q "the monitor restarted with the new settings" "$OUT/install" || fail "install did not restart the monitor"
+! grep -q "still running the old version" "$OUT/install" || fail "a monitor setting asked for a restart of the stack"
+sleep 3
+[ "$(state demo)" = up ] || fail "not up after the monitor's restart by install"
+[ "$(count 'demo down')" = 2 ] || fail "on_down ran at the monitor's restart by install"
+
 casebmc-server stop demo
 wait_for demo stopped 30
 [ -z "$(containers demo)" ] || fail "containers left after stop"
@@ -134,6 +144,13 @@ sleep 4
 [ "$(state old)" = up ] || fail "not up after the takeover"
 [ "$(count 'old down')" = 0 ] || fail "on_down ran at the takeover"
 [ "$(containers old)" = "$before" ] || echo "note: Compose created the container again at the takeover" >&2
+
+echo "== a start that fails"
+! casebmc-server install broken --dir "$T/broken" || fail "a stack whose container ends started"
+[ "$(state broken)" = down ] || fail "a failed start is not shown as down"
+grep -q '"stale_after":0' /run/casebmc-server/broken.json || fail "a failed start's state goes stale"
+casebmc-server remove broken
+[ ! -e /run/casebmc-server/broken.json ] || fail "the state is left after remove"
 
 echo "== check, remove"
 casebmc-server check
