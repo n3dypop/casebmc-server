@@ -3,7 +3,7 @@
 use crate::paths::Paths;
 use crate::stack::{self, Mode, Stack};
 use crate::units;
-use crate::util::{have, output_of};
+use crate::util::{have, is_root, output_of};
 use serde_json::Value;
 use std::path::Path;
 use std::process::Command;
@@ -65,6 +65,20 @@ pub fn notes(paths: &Paths) -> Vec<Note> {
                             "{}: {}'s units stop when {} logs out (loginctl enable-linger {})",
                             name, user, user, user
                         )));
+                    }
+                }
+                if stack::secrets(&s.dir).iter().any(|m| m.required) {
+                    if !is_root() {
+                        n.push(Note::Ok(format!("{}: its secrets are checked only as root (sudo casebmc-server doctor)", name)));
+                    } else {
+                        for m in s.missing_secrets(paths).into_iter().filter(|m| m.required) {
+                            n.push(Note::Warn(format!(
+                                "{}: secret `{}` is missing ({})",
+                                name,
+                                m.name,
+                                paths.secrets(name).join(&m.name).display()
+                            )));
+                        }
                     }
                 }
             }

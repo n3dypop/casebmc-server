@@ -22,7 +22,7 @@ use crate::state;
 use crate::steps;
 use crate::systemd;
 use crate::units::{self, main_target, monitor_unit};
-use crate::util::{have, make_dir, random_hex, run_captured, run_quiet, run_shown, stdin_is_tty};
+use crate::util::{have, make_dir, random_hex, run_captured, run_shown, stdin_is_tty};
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::Read;
@@ -351,8 +351,9 @@ fn take_over_old(paths: &Paths, name: &str) -> Result<bool, String> {
     println!("{}: taking over from {} (casebmc-server 0.x)", name, old_stack);
     let was_up = state::word(paths, name) == "up";
     for u in [&old_monitor, &old_stack] {
-        run_quiet(systemd::systemctl(&["stop", u]));
-        run_quiet(systemd::systemctl(&["reset-failed", u]));
+        let t = systemd::system(u);
+        let _ = t.stop();
+        t.reset_failed();
     }
     let _ = fs::remove_file(&link);
     if was_up && state::hand_over_up(paths, name) {
@@ -400,6 +401,24 @@ fn running(s: &Stack) -> bool {
     match s.mode() {
         Mode::Unit => systemd::system(&monitor_unit(&s.name)).is_active(),
         _ => main_target(s).is_active(),
+    }
+}
+
+/// Says which secrets `secrets.example` names are not on this machine,
+/// and how to put a missing one there.
+fn note_secrets(paths: &Paths, s: &Stack) {
+    let dir = paths.secrets(&s.name);
+    for m in s.missing_secrets(paths) {
+        if m.required {
+            println!(
+                "{}: secret `{}` is missing; put it there with `sudo install -m 600 /dev/stdin {}`",
+                s.name,
+                m.name,
+                dir.join(&m.name).display()
+            );
+        } else {
+            println!("{}: secret `{}` is not set (optional)", s.name, m.name);
+        }
     }
 }
 
@@ -468,7 +487,7 @@ pub fn install(paths: &Paths, name: &str, src: Source) -> Result<(), String> {
             }
             // Units of the old shape must not stay enabled.
             for u in units::all_units(name) {
-                run_quiet(systemd::systemctl(&["disable", "--now", &u]));
+                let _ = systemd::system(&u).disable_and_stop();
             }
         }
     }
@@ -483,6 +502,7 @@ pub fn install(paths: &Paths, name: &str, src: Source) -> Result<(), String> {
     if !changed_units.is_empty() {
         systemd::daemon_reload()?;
     }
+    note_secrets(paths, &s);
 
     if !existed {
         println!("{}: installed ({}, {} files)", name, s.mode().word(), entries.iter().filter(|e| e.data.is_some()).count());
@@ -524,7 +544,7 @@ pub fn install(paths: &Paths, name: &str, src: Source) -> Result<(), String> {
     }
     let monitor = systemd::system(&monitor_unit(name));
     if n.monitor && monitor.is_active() {
-        if monitor.quiet(&["try-restart"]) {
+        if monitor.try_restart().is_ok() {
             println!("{}: the monitor restarted with the new settings", name);
         } else {
             println!("{}: the monitor did not restart (casebmc-server logs {} --monitor)", name, name);

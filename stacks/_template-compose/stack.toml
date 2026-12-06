@@ -4,6 +4,7 @@
 kind = "compose"
 description = "An example web server"
 # label = "web"                 # on the OLED (default: the directory's name)
+# after = ["tailscaled.service"]  # start after these units; at shutdown, stop before them
 
 # Optional. Commands run with sh in the stack's directory, as root, with
 # bin/ first in PATH and STACK, STACK_DIR, SECRETS_DIR, STATE_DIR and

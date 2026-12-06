@@ -34,6 +34,9 @@ pub struct Spec {
     pub exec: Option<String>,
     pub schedule: Option<String>,
     pub unit: Option<String>,
+    /// Units to start after (and, at shutdown, to stop before).
+    #[serde(default)]
+    pub after: Vec<String>,
     pub setup: Option<String>,
     pub before_start: Option<String>,
     pub reload: Option<String>,
@@ -142,11 +145,14 @@ impl Spec {
                 e.push(format!("user `{}` is not a user name", u));
             }
         }
-        if let Some(u) = &self.unit {
+        for (key, u) in self.unit.iter().map(|u| ("unit", u)).chain(self.after.iter().map(|u| ("after", u))) {
             if !is_unit_name(u) {
-                e.push(format!("unit `{}` is not a unit name (like tailscaled.service)", u));
+                e.push(format!("{} `{}` is not a unit name (like tailscaled.service)", key, u));
             } else if u.starts_with("casebmc-server-") {
-                e.push(format!("unit `{}` is one of casebmc-server's own", u));
+                e.push(format!("{} `{}` is one of casebmc-server's own", key, u));
+            } else if key == "after" && u.ends_with(".target") {
+                // A target orders itself after what it wants: a cycle with WantedBy=.
+                e.push(format!("after `{}`: a target is not something to start after", u));
             }
         }
         if let Some(s) = &self.schedule {
@@ -185,6 +191,17 @@ impl Spec {
         }
         if !(1..=1000).contains(&self.up_after) || !(1..=1000).contains(&self.down_after) || self.restart_after > 1000 {
             e.push("up_after and down_after must be 1-1000, restart_after 0-1000".into());
+        }
+        let mut seen = Vec::new();
+        for s in secrets(dir) {
+            let file_name = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
+            if s.name.is_empty() || !s.name.chars().all(file_name) || s.name == "." || s.name == ".." {
+                e.push(format!("{}: `{}` is not a secret name (a-z, A-Z, 0-9, ., _ and -)", SECRETS_FILE, s.name));
+            } else if seen.contains(&s.name) {
+                e.push(format!("{}: `{}` is there twice", SECRETS_FILE, s.name));
+            } else {
+                seen.push(s.name);
+            }
         }
         e
     }
@@ -313,6 +330,38 @@ impl Stack {
     }
 }
 
+/// The names of a stack's secrets, never their values.
+pub const SECRETS_FILE: &str = "secrets.example";
+
+/// A secret a stack reads from `SECRETS_DIR`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Secret {
+    pub name: String,
+    /// The stack does not work as meant without it.
+    pub required: bool,
+}
+
+/// The secrets `secrets.example` in `dir` names: one per line, `?` after
+/// the name when the stack works without it; `#` begins a comment line.
+pub fn secrets(dir: &Path) -> Vec<Secret> {
+    let text = std::fs::read_to_string(dir.join(SECRETS_FILE)).unwrap_or_default();
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(|l| match l.strip_suffix('?') {
+            Some(n) => Secret { name: n.trim().to_string(), required: false },
+            None => Secret { name: l.to_string(), required: true },
+        })
+        .collect()
+}
+
+impl Stack {
+    /// The secrets it names that are not on this machine.
+    pub fn missing_secrets(&self, paths: &Paths) -> Vec<Secret> {
+        secrets(&self.dir).into_iter().filter(|s| !paths.secrets(&self.name).join(&s.name).is_file()).collect()
+    }
+}
+
 /// Every installed stack, by name.
 pub fn names(paths: &Paths) -> Vec<String> {
     let mut v: Vec<String> = std::fs::read_dir(paths.stacks())
@@ -365,6 +414,15 @@ mod tests {
         assert!(problems("kind = \"local\"\nunit = \"rex.socket\"\nuser = \"pi\"\ncritical = true", false).is_empty());
         assert_eq!(problems("kind = \"local\"\nunit = \"a.service\"\nbefore_start = \"x\"", false).len(), 1);
         assert_eq!(problems("kind = \"local\"\nunit = \"rex\"", false).len(), 1);
+        assert!(problems("kind = \"compose\"\nafter = [\"tailscaled.service\"]", true).is_empty());
+        assert_eq!(problems("kind = \"compose\"\nafter = [\"multi-user.target\"]", true).len(), 1);
+        assert_eq!(
+            problems("kind = \"compose\"\nafter = [\"x\", \"casebmc-server-stack@a.service\"]", true),
+            [
+                "after `x` is not a unit name (like tailscaled.service)",
+                "after `casebmc-server-stack@a.service` is one of casebmc-server's own"
+            ]
+        );
         assert_eq!(problems("kind = \"local\"\nunit = \"casebmc-server-stack@x.service\"", false).len(), 1);
         assert_eq!(problems("kind = \"local\"\nexec = \"a\"\nuser = \"Bad\"", false).len(), 1);
         assert_eq!(problems("kind = \"local\"\nexec = \" \"", false), ["exec is empty"]);
@@ -408,5 +466,26 @@ mod tests {
         let dir = std::fs::canonicalize(p.stack("dns")).unwrap();
         let text = String::from_utf8(out.stdout).unwrap();
         assert!(text.starts_with(&format!("dns {} {}\n", p.secrets("dns").display(), dir.display())), "{}", text);
+    }
+
+    #[test]
+    fn secrets_named_in_secrets_example() {
+        let d = tempfile::tempdir().unwrap();
+        let p = Paths::under(d.path());
+        std::fs::create_dir_all(p.stack("dns")).unwrap();
+        std::fs::write(p.stack("dns").join(FILE), "kind = \"local\"\nexec = \"x\"\n").unwrap();
+        std::fs::write(p.stack("dns").join(SECRETS_FILE), "# names only\napi-token\n\n  stats ? \n").unwrap();
+        let s = Stack::load(&p, "dns").unwrap();
+        let names = |v: Vec<Secret>| v.into_iter().map(|s| (s.name, s.required)).collect::<Vec<_>>();
+        assert_eq!(names(s.missing_secrets(&p)), [("api-token".to_string(), true), ("stats".to_string(), false)]);
+        std::fs::create_dir_all(p.secrets("dns")).unwrap();
+        std::fs::write(p.secrets("dns").join("api-token"), "x").unwrap();
+        assert_eq!(names(s.missing_secrets(&p)), [("stats".to_string(), false)]);
+        for bad in ["../x", "a # note", "a??", "?"] {
+            std::fs::write(p.stack("dns").join(SECRETS_FILE), format!("{}\n", bad)).unwrap();
+            assert!(Stack::load(&p, "dns").unwrap_err().contains("is not a secret name"), "{}", bad);
+        }
+        std::fs::write(p.stack("dns").join(SECRETS_FILE), "a\na?\n").unwrap();
+        assert!(Stack::load(&p, "dns").unwrap_err().contains("`a` is there twice"));
     }
 }

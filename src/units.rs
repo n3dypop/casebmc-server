@@ -66,6 +66,8 @@ pub fn render(s: &Stack) -> Vec<(String, String)> {
     let user = s.spec.user.as_ref().map(|u| format!("User={}\n", u)).unwrap_or_default();
     let pre = if s.spec.before_start.is_some() { format!("ExecStartPre=+{} _before-start {}\n", PROGRAM, n) } else { String::new() };
     let reload = if s.spec.reload.is_some() { format!("ExecReload=+{} _reload {}\n", PROGRAM, n) } else { String::new() };
+    // Units the stack starts after and, at shutdown, stops before (its monitor too).
+    let after = if s.spec.after.is_empty() { String::new() } else { format!("After={}\n", s.spec.after.join(" ")) };
     let (stack_u, timer_u, mon_u) = (stack_unit(n), timer_unit(n), monitor_unit(n));
     let mut out = Vec::new();
     let monitor_deps = match s.mode() {
@@ -75,7 +77,7 @@ pub fn render(s: &Stack) -> Vec<(String, String)> {
                 format!(
                     "{head}[Unit]\nDescription={desc} (casebmc-server)\nDocumentation={DOC}\n\
                      # Wants, not Requires: Docker restarting (an upgrade, with live-restore) does not stop the stack.\n\
-                     Wants=docker.service network-online.target\nAfter=docker.service containerd.service network-online.target\n\
+                     Wants=docker.service network-online.target\nAfter=docker.service containerd.service network-online.target\n{after}\
                      Wants={mon_u}\n\n[Service]\nType=oneshot\nRemainAfterExit=yes\n{pre}ExecStart={PROGRAM} _compose-up {n}\n\
                      # After a stop and after a failed start alike (a failed start is shown as down).\n\
                      ExecStopPost={PROGRAM} _compose-down {n}\n{reload}\
@@ -90,7 +92,7 @@ pub fn render(s: &Stack) -> Vec<(String, String)> {
                 stack_u.clone(),
                 format!(
                     "{head}[Unit]\nDescription={desc} (casebmc-server)\nDocumentation={DOC}\n\
-                     Wants=network-online.target\nAfter=network-online.target\nWants={mon_u}\n\n\
+                     Wants=network-online.target\nAfter=network-online.target\n{after}Wants={mon_u}\n\n\
                      [Service]\nType=exec\n{user}{pre}ExecStart={PROGRAM} _exec {n}\n\
                      # A failed start is shown as down.\nExecStopPost=+{PROGRAM} _stopped {n}\n\
                      {reload}Restart=on-failure\nRestartSec=5\n\n\
@@ -105,9 +107,9 @@ pub fn render(s: &Stack) -> Vec<(String, String)> {
                 stack_u.clone(),
                 format!(
                     "{head}[Unit]\nDescription={desc} (casebmc-server)\nDocumentation={DOC}\n\
-                     Wants=network-online.target\nAfter=network-online.target\n\n\
+                     Wants=network-online.target\nAfter=network-online.target\n{after}\n\
                      [Service]\nType=oneshot\n{user}{pre}ExecStart={PROGRAM} _exec {n}\nExecStopPost=+{PROGRAM} _ran {n}\n\
-                     TimeoutStartSec=2h\n"
+                     TimeoutStartSec=2h\n# A background job: everything else goes first.\nNice=10\nIOSchedulingClass=idle\n"
                 ),
             ));
             out.push((
@@ -130,7 +132,7 @@ pub fn render(s: &Stack) -> Vec<(String, String)> {
     out.push((
         mon_u,
         format!(
-            "{head}[Unit]\nDescription=Monitor of stack {n} (casebmc-server)\nDocumentation={DOC}\n{monitor_deps}\n\
+            "{head}[Unit]\nDescription=Monitor of stack {n} (casebmc-server)\nDocumentation={DOC}\n{monitor_deps}{after}\n\
              [Service]\nExecStart={PROGRAM} _monitor {n}\n\
              # Whether the stack stopped, the host shuts down or the monitor failed, on_down runs;\n\
              # a restart of the monitor alone while the stack is up hands over without it.\n\
@@ -233,6 +235,22 @@ mod tests {
         assert!(m.contains("After=tailscaled.service network-online.target\n") && m.ends_with("[Install]\nWantedBy=multi-user.target\n"));
         let s = stack("kind = \"local\"\nunit = \"app.socket\"\nuser = \"pi\"");
         assert_eq!(main_target(&s), Target::User { user: "pi".into(), unit: "app.socket".into() });
+    }
+
+    #[test]
+    fn order_and_priority() {
+        let after = "after = [\"tailscaled.service\", \"b.mount\"]";
+        let f = render(&stack(&format!("kind = \"compose\"\n{}", after)));
+        let s = file(&f, "casebmc-server-stack@web.service");
+        assert!(s.contains("After=docker.service containerd.service network-online.target\nAfter=tailscaled.service b.mount\n"));
+        assert!(file(&f, "casebmc-server-monitor@web.service").contains("After=tailscaled.service b.mount\n"));
+        let f = render(&stack(&format!("kind = \"local\"\nunit = \"x.service\"\n{}", after)));
+        assert!(file(&f, "casebmc-server-monitor@web.service").contains("After=tailscaled.service b.mount\n"));
+        // Without it, no line.
+        assert!(!render(&stack("kind = \"compose\"")).iter().any(|(_, b)| b.contains("tailscaled")));
+        // A schedule's run gives way to everything else.
+        let f = render(&stack("kind = \"local\"\nexec = \"x\"\nschedule = \"04:00\""));
+        assert!(file(&f, "casebmc-server-stack@web.service").contains("Nice=10\nIOSchedulingClass=idle\n"));
     }
 
     #[test]

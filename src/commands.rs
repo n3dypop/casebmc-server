@@ -1,20 +1,26 @@
 //! The user's commands: start, stop, logs and the rest (`install` and
 //! `check` are in [`crate::install`], `doctor` in [`crate::doctor`]).
 
+use crate::docker;
 use crate::paths::Paths;
 use crate::stack::{self, Mode, Stack};
 use crate::state;
 use crate::steps::{self, compose, make_dirs};
 use crate::systemd::{self, Target};
 use crate::units::{self, main_target, monitor_unit, stack_unit};
-use crate::util::{local_datetime, run_quiet, run_shown, user_ids};
-use std::process::{Command, Stdio};
+use crate::util::{local_datetime, run_shown, user_ids};
+use std::process::Command;
+use std::time::Duration;
 
-/// Enables a unit and starts it: two calls, as `enable --now` does not
-/// fail when the start does.
+/// Names what failed: `starting web.service: job failed`.
+fn doing(what: &str, t: &Target, r: Result<(), String>) -> Result<(), String> {
+    r.map_err(|e| format!("{} {}: {}", what, t.describe(), e))
+}
+
+/// Enables a unit and starts it, the start waited for.
 fn enable_and_start(t: &Target) -> Result<(), String> {
-    t.run(&["enable", "--quiet"], &format!("enabling {}", t.describe()))?;
-    t.run(&["start"], &format!("starting {}", t.describe()))
+    doing("enabling", t, t.enable())?;
+    doing("starting", t, t.start())
 }
 
 /// Starts the stack now and at every boot.
@@ -48,10 +54,11 @@ pub fn stop(paths: &Paths, name: &str, force: bool) -> Result<(), String> {
     let s = Stack::load(paths, name)?;
     needs_force(&s, "stop", force)?;
     if s.mode() == Mode::Unit {
-        systemd::system(&monitor_unit(name)).run(&["disable", "--now"], "stopping the monitor")?;
+        let m = systemd::system(&monitor_unit(name));
+        doing("stopping", &m, m.disable_and_stop())?;
     }
     let t = main_target(&s);
-    t.run(&["disable", "--now"], &format!("stopping {}", t.describe()))
+    doing("stopping", &t, t.disable_and_stop())
 }
 
 pub fn restart(paths: &Paths, name: &str) -> Result<(), String> {
@@ -60,7 +67,7 @@ pub fn restart(paths: &Paths, name: &str) -> Result<(), String> {
         return Err(format!("{} runs at set times and keeps nothing running; `casebmc-server run {}` runs it now", name, name));
     }
     let t = main_target(&s);
-    t.run(&["restart"], &format!("restarting {}", t.describe()))
+    doing("restarting", &t, t.restart())
 }
 
 /// Re-reads the stack's settings without stopping it (its `reload`).
@@ -75,7 +82,7 @@ pub fn reload(paths: &Paths, name: &str) -> Result<(), String> {
     }
     match s.mode() {
         Mode::Unit => steps::reload(paths, name),
-        _ => t.run(&["reload"], "systemctl reload"),
+        _ => doing("reloading", &t, t.reload()),
     }
 }
 
@@ -86,7 +93,8 @@ pub fn run_now(paths: &Paths, name: &str) -> Result<(), String> {
         return Err(format!("{} has no schedule; run is for stacks that run at set times", name));
     }
     println!("running {} (logs: casebmc-server logs {})", name, name);
-    let r = systemd::system(&stack_unit(name)).run(&["start"], "the run");
+    let t = systemd::system(&stack_unit(name));
+    let r = doing("running", &t, t.start());
     if let Some(v) = state::read_json(&paths.last_run(name)) {
         println!(
             "{}: {}",
@@ -153,7 +161,7 @@ pub fn list(paths: &Paths) -> String {
                 let st = state::read(paths, &name);
                 let word = st.as_ref().and_then(|v| v["state"].as_str()).unwrap_or("-");
                 let detail = st.as_ref().and_then(|v| v["detail"].as_str()).unwrap_or("");
-                let running = main_target(&s).show("ActiveState");
+                let running = main_target(&s).active_state();
                 out.push_str(&row(&name, s.mode().word(), if running.is_empty() { "?" } else { &running }, word, detail));
             }
             Err(e) => out.push_str(&row(&name, "?", "?", "-", &e)),
@@ -178,18 +186,23 @@ pub fn status(paths: &Paths, name: &str) -> Result<(), String> {
         println!("critical: stop and remove need --force");
     }
     println!();
-    let mut c = t.systemctl(&["status", "--no-pager", "--lines=5"]);
+    let mut units = vec![t];
     if s.mode() == Mode::Schedule {
-        c.arg(stack_unit(name));
+        units.push(systemd::system(&stack_unit(name)));
     }
-    let _ = c.stdin(Stdio::null()).status();
-    let _ = systemd::system(&monitor_unit(name)).systemctl(&["status", "--no-pager", "--lines=5"]).stdin(Stdio::null()).status();
+    units.push(systemd::system(&monitor_unit(name)));
+    for u in units {
+        let (active, sub) = u.states();
+        println!("{}: {}", u.describe(), if active.is_empty() { "?".into() } else { format!("{} ({})", active, sub) });
+    }
     if s.mode() == Mode::Compose {
-        println!();
-        let mut c = compose(paths, &s);
-        c.args(["ps", "-a"]);
-        run_shown(c, "docker compose ps")?;
+        match docker::containers(name, Duration::from_secs(15)) {
+            Ok(list) if list.is_empty() => println!("no containers"),
+            Ok(list) => list.iter().for_each(|c| println!("container {}: {}", c.name, c.status)),
+            Err(e) => println!("containers: {}", e),
+        }
     }
+    println!("logs: casebmc-server logs {} [--monitor]", name);
     Ok(())
 }
 
@@ -205,27 +218,28 @@ pub fn remove(paths: &Paths, name: &str, force: bool, purge: bool) -> Result<(),
         Ok(s) => {
             needs_force(&s, "remove", force)?;
             if s.mode() == Mode::Unit {
-                systemd::system(&monitor_unit(name)).run(&["disable", "--now"], "stopping the monitor")?;
+                let m = systemd::system(&monitor_unit(name));
+                doing("stopping", &m, m.disable_and_stop())?;
                 println!("{} keeps running; casebmc-server no longer watches it", main_target(&s).describe());
             } else {
                 let t = main_target(&s);
-                t.run(&["disable", "--now"], &format!("stopping {}", t.describe()))?;
+                doing("stopping", &t, t.disable_and_stop())?;
                 // A schedule's run, if one is going.
-                run_quiet(systemd::system(&stack_unit(name)).systemctl(&["stop"]));
+                let _ = systemd::system(&stack_unit(name)).stop();
             }
         }
         Err(e) if !force => return Err(format!("{}; it cannot be checked, so `remove {} --force` removes it", e, name)),
         Err(e) => {
             println!("{}; removing it all the same", e);
             for u in units::all_units(name) {
-                run_quiet(systemd::systemctl(&["disable", "--now", &u]));
+                let _ = systemd::system(&u).disable_and_stop();
             }
         }
     }
     units::remove(&paths.units, name).map_err(|e| format!("removing the units: {}", e))?;
     systemd::daemon_reload()?;
     for u in units::all_units(name) {
-        run_quiet(systemd::systemctl(&["reset-failed", &u]));
+        systemd::system(&u).reset_failed();
     }
     let rm = |p: std::path::PathBuf| match std::fs::remove_file(&p) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => println!("cannot remove {}: {}", p.display(), e),

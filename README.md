@@ -91,6 +91,7 @@ schedule = "04:00"           # ... or, with exec, run at these times
 unit = "tailscaled.service"  # a unit that is already there
 user = "pi"                  # exec runs as this user; with unit, a user's unit
 
+after = ["tailscaled.service"]  # start after these units; at shutdown, stop before them
 setup = "bin/setup"          # once, when the stack is first installed
 before_start = "bin/env"     # before starting (not with unit); failing stops the start
 reload = "bin/reload"        # casebmc-server reload <name>
@@ -121,6 +122,12 @@ read them (give it what it needs in `STATE_DIR` from `before_start`).
 `user` must exist on the server; `install` refuses the stack otherwise.
 
 `schedule` is `HH:MM` (every day) or a systemd calendar event (`Mon 03:00`).
+A scheduled run is a background job: it runs at `Nice=10` with idle I/O, so
+the other stacks go first.
+
+`after` orders the stack (and its monitor) after units it uses, such as a
+VPN whose address it listens on, not after targets. It only orders them:
+it does not start them. With `unit`, only the monitor is ordered.
 
 Without `check`, the monitor checks by kind: every container of the
 project's services running (and healthy, if it has a health check); the
@@ -172,14 +179,25 @@ every user of the server: values are not for secrets.
 
 ### Secrets
 
-Stacks carry a `secrets.example` with the names of what they read, never
-the values. The values are put on the server once:
+Stacks carry a `secrets.example` with the names of what they read, one
+per line (`a-z`, `A-Z`, `0-9`, `.`, `_`, `-`), never the values; `?` after
+a name marks one the stack works without, and a line beginning with `#`
+is a comment:
+
+```
+api-token
+stats-login?
+```
+
+The values are put on the server once:
 
 ```sh
 sudo install -m 600 /dev/stdin /etc/casebmc-server/secrets/web/api-token
 ```
 
-`install` never touches them; `remove` keeps them unless `--purge`.
+`install` never touches them, but says which are missing; `doctor` (as
+root) warns about a missing one that is not marked `?`. `remove` keeps
+them unless `--purge`.
 
 ## Commands
 

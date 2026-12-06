@@ -7,7 +7,8 @@ description = "An example program"
 # One of:
 exec = "run"                    # kept running, restarted when it fails
 # schedule = "05:00"            # with exec: run at these times instead (HH:MM every
-#                               # day, or a systemd calendar event like "Mon 03:00")
+#                               # day, or a systemd calendar event like "Mon 03:00");
+#                               # a run is a background job (Nice=10, idle I/O)
 # unit = "example.service"      # instead of exec: a service that is already there
 
 # user = "pi"                   # exec runs as this user (default root); with unit,
@@ -18,7 +19,8 @@ exec = "run"                    # kept running, restarted when it fails
 info = "info"
 
 # Optional, as for compose stacks (see _template-compose/stack.toml):
-# setup, before_start, reload, check, on_up, on_down, interval, up_after,
-# down_after, restart_after, critical, label.
+# after, setup, before_start, reload, check, on_up, on_down, interval,
+# up_after, down_after, restart_after, critical, label.
+# With unit, after orders only the monitor.
 # Without check, the monitor checks that the unit is active (exec, unit)
 # or that the last run succeeded (schedule).

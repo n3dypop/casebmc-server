@@ -6,7 +6,7 @@ use crate::stack::{self, Mode, Stack};
 use crate::state;
 use crate::systemd;
 use crate::units::{self, monitor_unit, stack_unit, timer_unit};
-use crate::util::{atomic_write, make_dir, run_quiet, run_shown, unix_secs, user_ids};
+use crate::util::{atomic_write, make_dir, run_shown, unix_secs, user_ids};
 use serde_json::json;
 use std::process::Command;
 
@@ -150,7 +150,7 @@ pub fn prerm(paths: &Paths) {
             _ => vec![monitor_unit(&name), stack_unit(&name), timer_unit(&name)],
         };
         for u in units {
-            run_quiet(systemd::systemctl(&["disable", "--now", &u]));
+            let _ = systemd::system(&u).disable_and_stop();
         }
     }
 }

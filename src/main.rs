@@ -11,10 +11,11 @@
 //! - [`monitor`]: checks a stack and runs its `on_up` / `on_down`;
 //! - [`state`]: the state file casebmc reads;
 //! - [`doctor`]: checks the host;
-//! - [`docker`], [`systemd`], [`util`], [`paths`]: the rest.
+//! - [`docker`], [`systemd`] (over [`dbus`]), [`util`], [`paths`]: the rest.
 
 mod cli;
 mod commands;
+mod dbus;
 mod docker;
 mod doctor;
 mod install;

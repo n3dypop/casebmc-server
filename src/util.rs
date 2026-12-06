@@ -192,11 +192,6 @@ pub fn run_shown(mut cmd: Command, what: &str) -> Result<(), String> {
     }
 }
 
-/// Runs a command without its input and error output; whether it succeeded.
-pub fn run_quiet(mut cmd: Command) -> bool {
-    cmd.stdin(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
-}
-
 /// The output of a command, trimmed, or empty when it fails to run.
 pub fn output_of(mut cmd: Command) -> String {
     cmd.stdin(Stdio::null())

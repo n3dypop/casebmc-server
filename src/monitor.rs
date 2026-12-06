@@ -44,10 +44,9 @@ const HOOK_TIMEOUT: Duration = Duration::from_secs(90);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 const INFO_TIMEOUT: Duration = Duration::from_secs(15);
 const DOCKER_TIMEOUT: Duration = Duration::from_secs(15);
-const SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long `on_down` may take, all tries together, when the monitor stops
-/// (the unit's `TimeoutStopSec` is 2 min: above this and the systemctl
-/// calls before it).
+/// (the unit's `TimeoutStopSec` is 2 min: above this and the questions to
+/// systemd before it, 10 s each at most).
 const STOP_BUDGET: Duration = Duration::from_secs(60);
 /// How long after a handover a new monitor may take it over.
 pub const HANDOVER_WINDOW: u64 = 120;
@@ -463,7 +462,9 @@ pub fn run(paths: &Paths, name: &str) -> Result<(), String> {
         }
         if restart {
             println!("{} failed checks in a row: restarting {}", m.t.ng, m.target.describe());
-            m.target.quiet(&["restart", "--no-block"]);
+            if let Err(e) = m.target.restart_no_wait() {
+                println!("cannot restart {}: {}", m.target.describe(), e);
+            }
         }
         m.save();
     }
@@ -477,29 +478,21 @@ fn end_reason(target: &Target) -> (State, String) {
     if result != "success" {
         return (State::Down, format!("the monitor failed ({})", result));
     }
-    let o = run_captured(target.systemctl(&["show", "-P", "Result"]), SYSTEMCTL_TIMEOUT);
-    if !o.ok {
-        return (State::Down, format!("cannot read the stack's state ({})", o.message));
-    }
-    match o.stdout.trim() {
-        "success" | "" => (State::Stopped, "stopped".into()),
-        r => (State::Down, format!("{} failed ({})", target.unit(), r)),
+    match target.result() {
+        Err(e) => (State::Down, format!("cannot read the stack's state ({})", e)),
+        Ok(r) if r == "success" || r.is_empty() => (State::Stopped, "stopped".into()),
+        Ok(r) => (State::Down, format!("{} failed ({})", target.unit(), r)),
     }
 }
 
 /// Whether the monitor ends only to start again while its stack keeps
-/// running: `jobs` is `systemctl list-jobs --no-legend` (JOB UNIT TYPE
-/// STATE), `main_state` the main unit's `ActiveState`.
-pub fn restarting_alone(jobs: &str, monitor_unit: &str, main_unit: &str, main_state: &str) -> bool {
-    let mut restart = false;
-    for l in jobs.lines() {
-        let f: Vec<&str> = l.split_whitespace().collect();
-        match (f.get(1), f.get(2)) {
-            (Some(u), _) if *u == main_unit => return false,
-            (Some(u), Some(t)) if *u == monitor_unit => restart = matches!(*t, "restart" | "try-restart" | "reload-or-restart"),
-            _ => {}
-        }
+/// running: `jobs` are systemd's queued jobs (unit, type), `main_state`
+/// the main unit's `ActiveState`.
+pub fn restarting_alone(jobs: &[(String, String)], monitor_unit: &str, main_unit: &str, main_state: &str) -> bool {
+    if jobs.iter().any(|(u, _)| u == main_unit) {
+        return false;
     }
+    let restart = jobs.iter().any(|(u, t)| u == monitor_unit && matches!(t.as_str(), "restart" | "try-restart" | "reload-or-restart"));
     restart && main_state == "active"
 }
 
@@ -509,9 +502,8 @@ fn handing_over(name: &str, target: &Target) -> bool {
     if std::env::var("SERVICE_RESULT").map_or(true, |r| r != "success") {
         return false;
     }
-    let jobs = run_captured(systemd::systemctl(&["list-jobs", "--no-legend", "--no-pager"]), SYSTEMCTL_TIMEOUT);
-    let state = run_captured(target.systemctl(&["show", "-P", "ActiveState"]), SYSTEMCTL_TIMEOUT);
-    jobs.ok && state.ok && restarting_alone(&jobs.stdout, &units::monitor_unit(name), target.unit(), state.stdout.trim())
+    let Ok(jobs) = systemd::jobs() else { return false };
+    restarting_alone(&jobs, &units::monitor_unit(name), target.unit(), &target.active_state())
 }
 
 /// `ExecStopPost` of the monitor's unit: runs `on_down` (tried again every
@@ -713,18 +705,19 @@ mod tests {
     #[test]
     fn handover_only_on_a_restart_of_the_monitor_alone() {
         let (mon, stack) = ("casebmc-server-monitor@web.service", "casebmc-server-stack@web.service");
-        let restart = "123 casebmc-server-monitor@web.service restart running\n";
-        assert!(restarting_alone(restart, mon, stack, "active"));
-        assert!(restarting_alone("9 casebmc-server-monitor@web.service try-restart running\n", mon, stack, "active"));
+        let jobs = |list: &[(&str, &str)]| list.iter().map(|(u, t)| (u.to_string(), t.to_string())).collect::<Vec<_>>();
+        let restart = (mon, "restart");
+        assert!(restarting_alone(&jobs(&[restart]), mon, stack, "active"));
+        assert!(restarting_alone(&jobs(&[(mon, "try-restart")]), mon, stack, "active"));
         // Stopped (the stack stopping, shutdown), or no job seen: on_down.
-        assert!(!restarting_alone("123 casebmc-server-monitor@web.service stop running\n", mon, stack, "active"));
-        assert!(!restarting_alone("", mon, stack, "active"));
+        assert!(!restarting_alone(&jobs(&[(mon, "stop")]), mon, stack, "active"));
+        assert!(!restarting_alone(&[], mon, stack, "active"));
         // The stack has a job of its own (restart, stop) or is not active.
-        assert!(!restarting_alone(&format!("{}124 casebmc-server-stack@web.service restart waiting\n", restart), mon, stack, "active"));
-        assert!(!restarting_alone(restart, mon, stack, "deactivating"));
+        assert!(!restarting_alone(&jobs(&[restart, (stack, "restart")]), mon, stack, "active"));
+        assert!(!restarting_alone(&jobs(&[restart]), mon, stack, "deactivating"));
         // Another stack's jobs do not count.
-        assert!(restarting_alone(&format!("{}5 casebmc-server-stack@db.service stop running\n", restart), mon, stack, "active"));
-        assert!(!restarting_alone("123 casebmc-server-monitor@webx.service restart running\n", mon, stack, "active"));
+        assert!(restarting_alone(&jobs(&[restart, ("casebmc-server-stack@db.service", "stop")]), mon, stack, "active"));
+        assert!(!restarting_alone(&jobs(&[("casebmc-server-monitor@webx.service", "restart")]), mon, stack, "active"));
     }
 
     #[test]
