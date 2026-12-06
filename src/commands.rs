@@ -10,13 +10,19 @@ use crate::units::{self, main_target, monitor_unit, stack_unit};
 use crate::util::{local_datetime, run_quiet, run_shown, user_ids};
 use std::process::{Command, Stdio};
 
+/// Enables a unit and starts it: two calls, as `enable --now` does not
+/// fail when the start does.
+fn enable_and_start(t: &Target) -> Result<(), String> {
+    t.run(&["enable", "--quiet"], &format!("enabling {}", t.describe()))?;
+    t.run(&["start"], &format!("starting {}", t.describe()))
+}
+
 /// Starts the stack now and at every boot.
 pub fn start(paths: &Paths, name: &str) -> Result<(), String> {
     let s = Stack::load(paths, name)?;
-    let t = main_target(&s);
-    t.run(&["enable", "--now"], &format!("starting {}", t.describe()))?;
+    enable_and_start(&main_target(&s))?;
     if s.mode() == Mode::Unit {
-        systemd::system(&monitor_unit(name)).run(&["enable", "--now"], "starting the monitor")?;
+        enable_and_start(&systemd::system(&monitor_unit(name)))?;
     }
     Ok(())
 }
