@@ -20,7 +20,7 @@ info = "info"
 
 # Optional, as for compose stacks (see _template-compose/stack.toml):
 # after, setup, before_start, reload, check, on_up, on_down, info_interval,
-# interval, up_after, down_after, restart_after, critical, label.
+# interval, up_after, down_after, restart_after, critical, label, links.
 # With unit, after orders only the monitor.
 # Without check, the monitor checks that the unit is active (exec, unit)
 # or that the last run succeeded (schedule).

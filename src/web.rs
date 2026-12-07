@@ -485,7 +485,11 @@ mod tests {
         });
         fake(&helper, |r| json!({ "ok": true, "data": format!("{} {}", r["op"].as_str().unwrap(), r["name"].as_str().unwrap()) }));
         std::fs::create_dir_all(paths.stack("dns")).unwrap();
-        std::fs::write(paths.stack("dns").join("stack.toml"), "kind = \"compose\"\ndescription = \"DNS\"\n").unwrap();
+        std::fs::write(
+            paths.stack("dns").join("stack.toml"),
+            "kind = \"compose\"\ndescription = \"DNS\"\nlinks = { admin = \"http://dns.{host}/\" }\n",
+        )
+        .unwrap();
         std::fs::write(paths.stack("dns").join("compose.yaml"), "services: {}\n").unwrap();
         let server = Server::http("127.0.0.1:0").unwrap();
         let port = server.server_addr().to_ip().unwrap().port();
@@ -493,6 +497,8 @@ mod tests {
 
         let (code, v) = http(port, "GET", "/api/v1/stacks", None, "");
         assert_eq!((code, &v["data"][0]["name"], &v["data"][0]["description"]), (200, &json!("dns"), &json!("DNS")), "{}", v);
+        let url = v["data"][0]["links"][0]["url"].as_str().unwrap();
+        assert!(v["data"][0]["links"][0]["name"] == "admin" && url.starts_with("http://dns.") && !url.contains("{host}"), "{}", v);
         assert_eq!(http(port, "GET", "/api/v1/status", None, "").1["data"]["hostname"], "pi");
         let (_, v) = http(port, "GET", "/api/v1/summary", None, "");
         assert_eq!((&v["data"]["total"], &v["data"]["casebmc"]["hostname"]), (&json!(1), &json!("pi")));

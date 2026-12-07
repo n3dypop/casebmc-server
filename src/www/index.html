@@ -81,21 +81,45 @@ main{display:grid;gap:28px;padding-top:24px;padding-bottom:48px}
 /* State word: icon and word together, never colour alone */
 .state{display:inline-flex;align-items:center;gap:6px;font-size:var(--fs-3);font-weight:600;white-space:nowrap}
 .k-ok{color:var(--ok)}.k-warn{color:var(--warn)}.k-bad{color:var(--bad)}.k-info{color:var(--info)}.k-idle{color:var(--idle)}
-.meta{display:flex;gap:4px 12px;flex-wrap:wrap;font-size:var(--fs-1);color:var(--muted);margin-top:4px}
-/* Stack rows */
-.srow{display:grid;grid-template-columns:7.5rem minmax(11rem,1fr) minmax(12rem,1.5fr) auto;grid-template-areas:"state name info acts";gap:6px 20px;align-items:start;padding:14px 18px;border-top:1px solid var(--line)}
+/* Stacks: a table per kind, a row per stack, its details folded under it */
+.sgroup+.sgroup{margin-top:10px}
+.gtitle{font-size:var(--fs-2);font-weight:600;color:var(--muted);padding:6px 18px 6px;border-top:1px solid var(--line)}
+.gtitle .s{font-weight:400;margin-left:4px}
+.scols,.srow{display:grid;grid-template-columns:minmax(12rem,1.1fr) 7.5rem minmax(0,1.6fr) 10.5rem;gap:4px 20px;padding:0 18px}
+.scols{font-size:var(--fs-1);color:var(--muted);padding-bottom:6px;border-bottom:1px solid var(--line)}
+.srow{grid-template-areas:"name state sum time" "det det det det";align-items:start;padding-top:10px;padding-bottom:10px;border-bottom:1px solid var(--line)}
+.sgroup .srow:last-child{border-bottom:0}
 .srow.lv-bad{background:var(--bad-tint)}.srow.lv-warn{background:var(--warn-tint)}
-.srow .state{grid-area:state;padding-top:1px}
+.srow.open{background:var(--sunk)}
+.srow.open.lv-bad{background:var(--bad-tint)}.srow.open.lv-warn{background:var(--warn-tint)}
 .sname{grid-area:name;min-width:0}
-.sname h3{font-size:var(--fs-4);overflow-wrap:anywhere}
-.sname .s{overflow-wrap:anywhere}
-.info{grid-area:info;min-width:0;font-size:var(--fs-2)}
-.info p{margin:0 0 4px;color:var(--muted);overflow-wrap:anywhere}
+.sname>.s{padding-left:20px;overflow-wrap:anywhere}
+.slinks{display:flex;flex-wrap:wrap;gap:2px 14px;padding-left:20px;margin-top:4px}
+.slinks a{display:inline-flex;align-items:center;gap:4px;font-size:var(--fs-2);color:var(--copper);text-decoration:none}
+.slinks a:hover{text-decoration:underline}
+.slinks svg.i{width:12px;height:12px}
+.sopen{border:0;background:none;padding:0;min-height:0;font-size:var(--fs-4);font-weight:600;gap:6px;justify-content:flex-start;text-align:left;overflow-wrap:anywhere}
+.sopen:hover:not(:disabled){background:none;text-decoration:underline;text-underline-offset:3px}
+.sopen .chev{color:var(--muted);transition:transform .15s}
+.sopen[aria-expanded=true] .chev{transform:rotate(90deg)}
+.sstate{grid-area:state;padding-top:2px}
+.ssum{grid-area:sum;min-width:0;padding-top:2px;font-size:var(--fs-3);color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.srow.lv-bad .ssum,.srow.lv-warn .ssum{color:var(--text)}
+.stime{grid-area:time;padding-top:2px;font-size:var(--fs-3)}
+.sdet{grid-area:det;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:14px 32px;align-items:start;margin-top:10px;padding:12px 0 4px 20px;border-top:1px dashed var(--line-2)}
+.fcols{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr));gap:14px 32px;min-width:0}
+.fgroup h4{margin:0 0 6px;font-size:var(--fs-1);font-weight:600;color:var(--muted)}
+.facts{display:grid;grid-template-columns:repeat(auto-fill,minmax(8.5rem,1fr));gap:8px 18px;margin:0}
+.facts dt{font-size:var(--fs-1);color:var(--muted)}
+.facts dd{margin:0;font-size:var(--fs-3);overflow-wrap:anywhere}
+.sdet>.s{margin:0}
+.report{margin:0 0 8px;font-size:var(--fs-3);overflow-wrap:anywhere}
 .kv{display:grid;grid-template-columns:max-content 1fr;gap:1px 12px;margin:0}
 .kv dt{color:var(--muted)}.kv dd{margin:0;overflow-wrap:anywhere;white-space:pre-line}
-.acts{grid-area:acts;display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;align-items:center}
+.acts{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;align-items:center;max-width:26rem}
 .acts button{font-size:var(--fs-2);padding:3px 10px}
-.acts .ask{font-size:var(--fs-2);max-width:22rem;text-align:right}
+.acts .ask{font-size:var(--fs-2);flex-basis:100%;text-align:right}
+.empty{margin:0;padding:14px 18px;border-top:1px solid var(--line)}
 .skel{height:12px;border-radius:3px;background:var(--line);margin:4px 0}
 /* Logs */
 #logbox{border-top:1px solid var(--line);padding:14px 18px 18px}
@@ -158,8 +182,14 @@ legend{font-size:var(--fs-3);font-weight:600;padding:0;margin-bottom:4px}
 @media (max-width:760px){
 .wrap{padding:0 14px}
 header{position:static}
-.srow{grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"name state" "info info" "acts acts";padding:14px}
-.acts{justify-content:flex-start}.acts .ask{text-align:left}
+.scols{display:none}
+.gtitle{padding-left:14px;padding-right:14px}
+.srow{grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"name state" "sum sum" "time time" "det det";padding:12px 14px}
+.ssum,.stime{padding-left:20px;font-size:var(--fs-2)}
+.ssum{white-space:normal;overflow-wrap:anywhere}
+.stime{display:flex;gap:4px 10px;flex-wrap:wrap}
+.sdet{grid-template-columns:minmax(0,1fr);padding-left:0}
+.acts{justify-content:flex-start;max-width:none}.acts .ask{text-align:left}
 .rrow{grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"label value" "trace trace" "range range";padding:12px 14px}
 .rrange{text-align:left;white-space:normal}
 .phead,.foot{padding-left:14px;padding-right:14px}
@@ -188,7 +218,7 @@ header{position:static}
 <div id="alerts" class="alerts" hidden></div>
 <section class="panel" aria-labelledby="h-stacks">
 <div class="phead"><h2 id="h-stacks">Stacks <span id="stacksum" class="s"></span></h2></div>
-<div id="stacks"><div class="srow"><div class="skel" style="width:60%"></div><div class="sname"><div class="skel" style="width:40%"></div><div class="skel" style="width:70%"></div></div></div></div>
+<div id="stacks"><div class="srow"><div class="sname"><div class="skel" style="width:50%"></div><div class="skel" style="width:80%"></div></div><div class="skel"></div></div></div>
 <section id="logbox" hidden aria-labelledby="logname">
 <div class="row" style="justify-content:space-between"><h3 id="logname" tabindex="-1"></h3>
 <div class="row"><label class="row" style="gap:6px"><input type="checkbox" id="logmon"> Monitor's log</label>

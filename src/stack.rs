@@ -10,6 +10,7 @@
 
 use crate::paths::Paths;
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -57,6 +58,10 @@ pub struct Spec {
     pub restart_after: u32,
     #[serde(default)]
     pub critical: bool,
+    /// Pages to open from the dashboard (its admin page, say): name -> URL.
+    /// `{host}` in a URL is this machine's short host name.
+    #[serde(default)]
+    pub links: BTreeMap<String, String>,
 }
 
 fn default_interval() -> u64 {
@@ -186,6 +191,18 @@ impl Spec {
         if self.description.chars().count() > 200 || self.description.chars().any(char::is_control) {
             e.push("description: at most 200 characters, on one line".into());
         }
+        if self.links.len() > 8 {
+            e.push("links: at most 8".into());
+        }
+        for (name, url) in &self.links {
+            if name.trim().is_empty() || name.chars().count() > 32 || name.chars().any(char::is_control) {
+                e.push(format!("links: `{}` is not a name (1-32 characters, on one line)", name));
+            }
+            let scheme = url.strip_prefix("http://").or_else(|| url.strip_prefix("https://"));
+            if scheme.is_none_or(str::is_empty) || url.len() > 500 || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                e.push(format!("links: the URL of `{}` must begin with http:// or https://, without spaces", name));
+            }
+        }
         if self.label.chars().count() > 32 || self.label.chars().any(char::is_control) {
             e.push("label: at most 32 characters, on one line".into());
         }
@@ -311,6 +328,11 @@ impl Stack {
     }
 
     /// What the OLED shows.
+    /// Its links, `{host}` filled in with `host`.
+    pub fn links(&self, host: &str) -> Vec<(String, String)> {
+        self.spec.links.iter().map(|(n, u)| (n.clone(), u.replace("{host}", host))).collect()
+    }
+
     pub fn label(&self) -> &str {
         if self.spec.label.is_empty() {
             &self.name
@@ -464,6 +486,15 @@ mod tests {
         assert_eq!(problems("kind = \"compose\"\ndescription = \"a\\nb\"\ninterval = 0\nup_after = 0", true).len(), 3);
         assert_eq!(problems("kind = \"compose\"\ninfo_interval = 86401", true), ["info_interval must be 0-86400 (seconds)"]);
         assert!(problems("kind = \"compose\"\ninfo_interval = 60", true).is_empty());
+        assert!(problems("kind = \"compose\"\nlinks = { \"管理画面\" = \"http://dns.{host}/\", api = \"https://x/y\" }", true).is_empty());
+        assert_eq!(
+            problems(
+                "kind = \"compose\"\nlinks = { a = \"javascript:alert(1)\", \" \" = \"http://x\", c = \"http://\", d = \"http://a b\" }",
+                true
+            )
+            .len(),
+            4
+        );
     }
 
     #[test]

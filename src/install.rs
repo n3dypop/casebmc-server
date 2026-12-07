@@ -392,6 +392,7 @@ fn own_settings(s: &Spec) -> Spec {
         down_after: 0,
         restart_after: 0,
         critical: false,
+        links: Default::default(),
         ..s.clone()
     }
 }

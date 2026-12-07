@@ -133,9 +133,21 @@ async function loadStacks() {
     drawStacks();
   } catch (e) {
     if (e.network) live(false, 'Offline, retrying');
-    $('stacks').replaceChildren(el('div', { className: 'srow' }, el('p', { className: 'k-bad', style: 'grid-column:1/-1;margin:0', textContent: 'Stacks unavailable: ' + e.message })));
+    $('stacks').replaceChildren(el('p', { className: 'k-bad empty', textContent: 'Stacks unavailable: ' + e.message }));
   }
 }
+
+// Stacks whose details are open, kept across redraws.
+const openStacks = new Set();
+const dur = (s) => (s < 60 ? 'under a minute' : s < 3600 ? Math.floor(s / 60) + ' min'
+  : s < 86400 ? Math.floor(s / 3600) + ' h ' + Math.floor((s % 3600) / 60) + ' min'
+  : Math.floor(s / 86400) + ' d ' + Math.floor((s % 86400) / 3600) + ' h');
+const KIND = { compose: 'Compose project', local: 'Command run as a service', unit: 'systemd unit', schedule: 'Timer' };
+// Two kinds of stack, each with columns that fit it.
+const GROUPS = [
+  { id: 'svc', title: 'Services', test: (s) => s.mode !== 'schedule', cols: ['Stack', 'State', 'Health', 'In this state'] },
+  { id: 'job', title: 'Scheduled jobs', test: (s) => s.mode === 'schedule', cols: ['Job', 'State', 'Last result', 'Schedule'] },
+];
 
 function drawStacks() {
   if (!stacks) return;
@@ -145,16 +157,29 @@ function drawStacks() {
   const counts = {};
   stackAlerts = [];
   if (!stacks.length) {
-    $('stacks').replaceChildren(el('div', { className: 'srow' }, el('p', { className: 's', style: 'grid-column:1/-1;margin:0', textContent: 'No stacks installed yet. Install one on the Pi with `sudo casebmc-server install <name>`.' })));
+    $('stacks').replaceChildren(el('p', { className: 's empty', textContent: 'No stacks installed yet. Install one on the Pi with `sudo casebmc-server install <name>`.' }));
     $('stacksum').textContent = '';
     drawAlerts();
     return;
   }
-  $('stacks').replaceChildren(...stacks.map((s) => {
-    const word = s.error ? 'error' : (s.monitor && s.monitor.state) || 'no report';
-    counts[word] = (counts[word] || 0) + 1;
-    return stackRow(s, word);
-  }));
+  const out = [];
+  for (const g of GROUPS) {
+    const list = stacks.filter(g.test);
+    if (!list.length) continue;
+    const cols = el('div', { className: 'scols' }, ...g.cols.map((c) => el('span', { textContent: c })));
+    cols.setAttribute('aria-hidden', 'true');
+    const box = el('div', { className: 'sgroup' },
+      el('h3', { className: 'gtitle', id: 'g-' + g.id }, g.title + ' ', el('span', { className: 's', textContent: String(list.length) })), cols);
+    box.setAttribute('role', 'group');
+    box.setAttribute('aria-labelledby', 'g-' + g.id);
+    for (const s of list) {
+      const word = s.error ? 'error' : (s.monitor && s.monitor.state) || 'no report';
+      counts[word] = (counts[word] || 0) + 1;
+      box.append(stackRow(s, word));
+    }
+    out.push(box);
+  }
+  $('stacks').replaceChildren(...out);
   const order = ['up', 'starting', 'stopping', 'stopped', 'down', 'error'];
   const parts = Object.keys(counts).sort((a, b) => order.indexOf(a) - order.indexOf(b)).map((k) => counts[k] + ' ' + k);
   $('stacksum').textContent = counts.up === stacks.length ? 'all ' + stacks.length + ' up' : parts.join(', ');
@@ -166,29 +191,84 @@ function drawStacks() {
 }
 
 function stackRow(s, word) {
-  const name = el('div', { className: 'sname' }, el('h3', { textContent: s.name }), s.description ? el('div', { className: 's', textContent: s.description }) : '');
-  if (s.error) {
-    stackAlerts.push(s.name + ': ' + s.error);
-    return el('div', { className: 'srow lv-bad' }, stateWord('bad', 'error'), name, el('div', { className: 'info' }, el('p', { textContent: s.error })));
-  }
   const m = s.monitor || {};
-  const level = m.state ? LEVEL[m.state] || 'warn' : 'idle';
-  if (m.state === 'down') stackAlerts.push(s.name + ' is down' + (m.detail ? ': ' + m.detail : ''));
+  const level = s.error ? 'bad' : m.state ? LEVEL[m.state] || 'warn' : 'idle';
+  if (s.error) stackAlerts.push(s.name + ': ' + s.error);
+  else if (m.state === 'down') stackAlerts.push(s.name + ' is down' + (m.detail ? ': ' + m.detail : ''));
   else if (level === 'warn') stackAlerts.push(s.name + ': ' + m.state + (m.detail ? ' (' + m.detail + ')' : ''));
 
-  const meta = el('div', { className: 'meta' }, el('span', { textContent: s.mode }), el('span', { textContent: 'service ' + (s.running || 'unknown') }));
-  if (s.schedule) meta.append(el('span', { textContent: 'runs at ' + s.schedule }));
-  if (s.critical) meta.append(el('span', { textContent: 'critical', title: 'Stopped with the command only' }));
-  name.append(meta);
+  // Name: it opens the details.
+  const open = openStacks.has(s.name);
+  const id = 'sd-' + s.name;
+  const btn = el('button', { type: 'button', className: 'sopen' }, chevron(), el('span', { textContent: s.name }));
+  btn.dataset.key = s.name + ':open';
+  btn.setAttribute('aria-expanded', String(open));
+  btn.setAttribute('aria-controls', id);
+  btn.onclick = () => {
+    if (openStacks.has(s.name)) openStacks.delete(s.name); else openStacks.add(s.name);
+    focusKey = s.name + ':open';
+    drawStacks();
+  };
+  const name = el('div', { className: 'sname' }, btn, s.description ? el('div', { className: 's', textContent: s.description }) : '');
+  // Its pages (stack.toml's links): only http and https, opened in a new tab.
+  const links = (s.links || []).filter((l) => /^https?:\/\//i.test(l.url));
+  if (links.length) {
+    name.append(el('div', { className: 'slinks' }, ...links.map((l) => {
+      const a = el('a', { href: l.url, target: '_blank', rel: 'noopener noreferrer', title: l.url }, el('span', { textContent: l.name }), outIcon());
+      a.setAttribute('aria-label', l.name + ' of ' + s.name + ' (opens in a new tab)');
+      return a;
+    })));
+  }
 
-  const kv = el('dl', { className: 'kv' });
-  const pair = (k, v, title) => kv.append(el('dt', { textContent: k }), el('dd', { textContent: v, title: title || '' }));
-  for (const [k, v] of Object.entries(m.values || {})) pair(k, typeof v === 'string' ? v : JSON.stringify(v));
-  if (s.last_run) pair('last run', ago(s.last_run.time) + ', ' + (s.last_run.ok ? 'done' : 'failed (' + (s.last_run.result || '?') + ')'), when(s.last_run.time));
-  if (m.since) pair('since', ago(m.since), when(m.since));
-  const info = el('div', { className: 'info' }, m.detail ? el('p', { textContent: m.detail }) : '', kv.childElementCount ? kv : '');
+  // What its monitor says, on one line; the whole text is in the details.
+  const said = s.error || m.detail || (m.state ? '' : 'Its monitor has not reported yet.');
+  const sum = el('div', { className: 'ssum', textContent: said, title: said });
 
-  return el('div', { className: 'srow' + (level === 'bad' || level === 'warn' ? ' lv-' + level : '') }, stateWord(level, word), name, info, buttons(s));
+  // When: how long in this state, or for a job its time and last run.
+  const time = el('div', { className: 'stime' });
+  if (s.mode === 'schedule') {
+    time.append(el('div', { textContent: s.schedule ? (/^\d{1,2}:\d{2}$/.test(s.schedule) ? 'daily at ' + s.schedule : s.schedule) : 'no timer' }));
+    const r = s.last_run;
+    time.append(el('div', { className: 's', textContent: r ? 'last run ' + ago(r.time) + (r.ok ? '' : ', failed') : 'no run yet', title: r ? when(r.time) : '' }));
+  } else if (m.since && !s.error) {
+    time.append(el('span', { textContent: 'for ' + dur(Date.now() / 1000 - m.since), title: 'since ' + when(m.since) }));
+  }
+
+  const row = el('div', { className: 'srow' + (level === 'bad' || level === 'warn' ? ' lv-' + level : '') + (open ? ' open' : '') },
+    name, el('div', { className: 'sstate' }, stateWord(level, word)), sum, time);
+  if (open) row.append(details(s, m, said, id));
+  return row;
+}
+
+function outIcon() {
+  const s = svgEl('svg', { class: 'i', viewBox: '0 0 16 16', 'aria-hidden': 'true' });
+  s.append(svgEl('path', { d: 'M9.5 2.5h4v4M13.5 2.5L7.5 8.5M11.5 9.5v4h-9v-9h4' }));
+  return s;
+}
+
+function chevron() {
+  const s = svgEl('svg', { class: 'i chev', viewBox: '0 0 16 16', 'aria-hidden': 'true' });
+  s.append(svgEl('path', { d: 'M6 3.5l4.5 4.5L6 12.5' }));
+  return s;
+}
+
+// The details of one stack: what its monitor reports, its service, its buttons.
+function details(s, m, said, id) {
+  const facts = (title, pairs, lead) => {
+    if (!pairs.length && !lead) return '';
+    const dl = el('dl', { className: 'facts' });
+    for (const [k, v, t] of pairs) dl.append(el('div', {}, el('dt', { textContent: k }), el('dd', { textContent: v, title: t || '' })));
+    return el('div', { className: 'fgroup' }, el('h4', { textContent: title }), lead ? el('p', { className: 'report', textContent: lead }) : '', pairs.length ? dl : '');
+  };
+  const reported = Object.entries(m.values || {}).map(([k, v]) => [k, typeof v === 'string' ? v : JSON.stringify(v)]);
+  const svc = [['kind', KIND[s.mode] || s.mode], ['service', s.running || 'unknown']];
+  if (m.checked) svc.push(['last check', ago(m.checked), when(m.checked)]);
+  if (m.ok != null) svc.push(['checks', m.ok + ' passed, ' + (m.ng || 0) + ' failed']);
+  if (m.since) svc.push(['since', when(m.since)]);
+  if (s.last_run) svc.push(['last run', ago(s.last_run.time) + ', ' + (s.last_run.ok ? 'done' : 'failed (' + (s.last_run.result || '?') + ')'), when(s.last_run.time)]);
+  if (s.critical) svc.push(['stop', 'from the command only']);
+  const acts = token ? buttons(s) : el('p', { className: 's', textContent: 'Starting, stopping and logs need the token.' });
+  return el('div', { className: 'sdet', id }, el('div', { className: 'fcols' }, facts('Reported by its monitor', reported, said.length > 40 ? said : ''), facts('Service', svc)), acts);
 }
 
 function clearConfirm() {
@@ -205,7 +285,6 @@ function askFirst(s, what, text, ok, danger) {
 
 function buttons(s) {
   const box = el('div', { className: 'acts' });
-  if (!token) return box;
   if (confirming && confirming.name === s.name) {
     const c = confirming;
     const yes = el('button', { type: 'button', className: c.danger ? 'go-danger' : 'press', textContent: c.ok });

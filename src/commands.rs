@@ -168,6 +168,12 @@ fn logs_command(paths: &Paths, name: &str, of_monitor: bool, args: &[String]) ->
     Ok(c)
 }
 
+/// This machine's host name up to the first dot (what `{host}` in links means).
+fn short_hostname() -> String {
+    let h = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
+    h.trim().split('.').next().unwrap_or("").to_string()
+}
+
 /// One line per stack.
 pub fn list(paths: &Paths) -> String {
     let row = |a: &str, b: &str, c: &str, d: &str, e: &str| format!("{:<16} {:<9} {:<11} {:<9} {}\n", a, b, c, d, e);
@@ -191,6 +197,7 @@ pub fn list(paths: &Paths) -> String {
 /// monitor's whole state. `running` is empty when unknown (a unit of a
 /// user's manager, asked by another user).
 pub fn list_json(paths: &Paths) -> Value {
+    let host = short_hostname();
     let stacks = stack::names(paths).into_iter().map(|name| match Stack::load(paths, &name) {
         Ok(s) => {
             let schedule = s.mode() == Mode::Schedule;
@@ -205,6 +212,7 @@ pub fn list_json(paths: &Paths) -> Value {
                 "running": main_target(&s).active_state(),
                 "monitor": state::read(paths, &name),
                 "last_run": if schedule { state::read_json(&paths.last_run(&name)) } else { None },
+                "links": s.links(&host).into_iter().map(|(name, url)| json!({ "name": name, "url": url })).collect::<Vec<_>>(),
             })
         }
         Err(e) => json!({ "name": name, "error": e }),
@@ -226,6 +234,9 @@ pub fn status(paths: &Paths, name: &str) -> Result<(), String> {
     }
     if s.spec.critical {
         println!("critical: stop and remove need --force");
+    }
+    for (n, u) in s.links(&short_hostname()) {
+        println!("link: {} {}", n, u);
     }
     println!();
     let mut units = vec![t];

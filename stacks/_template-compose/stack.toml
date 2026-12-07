@@ -29,3 +29,5 @@ info = "info"
 # down_after = 2
 # restart_after = 0             # restart after this many failing checks (0: never)
 # critical = false              # stop and remove need --force
+# Pages the dashboard links to, by name; {host} is the server's short host name.
+# links = { "Admin" = "http://web.{host}/" }

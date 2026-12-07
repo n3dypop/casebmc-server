@@ -107,6 +107,7 @@ up_after = 3                 # passing checks in a row to be up
 down_after = 2               # failing checks in a row to be down
 restart_after = 0            # restart after this many failing checks (0: never)
 critical = false             # stop and remove need --force
+links = { "Admin" = "http://dns.{host}/" }  # pages the dashboard links to ({host}: this machine's short name)
 ```
 
 Commands run with `sh -c` in the stack's directory, as root (`exec` as
@@ -245,7 +246,8 @@ loads is removed with `--force`.
 `casebmc-server-web.service` serves a page on `http://127.0.0.1:8470/`:
 
 - the stacks: whether they run, the monitor's state, its values, the last
-  scheduled run; start, stop, restart, reload, run now, and their logs;
+  scheduled run, their `links` (an admin page, say); start, stop, restart,
+  reload, run now, and their logs;
 - casebmc: the readings (temperature, fan, memory, disks, network, UPS),
   their history, its settings and actions (fans, LEDs, OLED, reboot).
 
