@@ -17,7 +17,7 @@ node_version: 22
 ```
 
 - Source code lives in: `src/`
-- Tests live in: `tests/` and inline `#[cfg(test)]`
+- Tests live in: `tests/*.rs` integration tests and inline `#[cfg(test)]`
 
 ---
 
@@ -26,10 +26,10 @@ node_version: 22
 ```autopilot
 install: cargo fetch
 typecheck: cargo check --all-targets
-lint: cargo clippy --all-targets
+lint: cargo clippy --all-targets -- -D warnings
 test: cargo test
-test_single: cargo test --test <file>
-test_coverage: node -e "require('fs').writeFileSync('/tmp/ai-work/cov-out/lcov.info','')"
+test_single: cargo test --test {stem}
+test_coverage: cargo llvm-cov --lcov --output-path /tmp/ai-work/cov-out/lcov.info
 coverage_output: /tmp/ai-work/cov-out/lcov.info
 ```
 
@@ -45,11 +45,13 @@ coverage_exclude:
 ## 3. Test File Conventions & Gate 1 (Test-Files-Only) Regex
 
 ```autopilot
-test_file_regex: (^|/)(tests/.+\.rs|.+_tests?\.rs)$
+test_file_regex: ^tests/[A-Za-z0-9_-]+\.rs$
 ```
 
 - Follow existing assertion and fixture conventions in the repository.
 - Run every test or typecheck command as a standalone `node /tmp/repo-autopilot/scripts/run-child-cmd.mjs <cmd>` call from the repository root.
+- Binary-only Cargo crate (`src/main.rs`, no `src/lib.rs`): integration tests under `tests/*.rs` cannot `use` internal crate modules directly; exercise CLI subcommands, flags, and config parsing via `std::process::Command::new(env!("CARGO_BIN_EXE_casebmc-server"))` with isolated temporary directories.
+- Keep all generated Rust tests `rustfmt`-clean and `cargo clippy --all-targets -- -D warnings`-clean.
 
 ---
 
