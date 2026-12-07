@@ -6,6 +6,8 @@ if [ "$1" = "remove" ]; then
     # monitors run on_down first). Containers are removed, volumes kept;
     # services a stack only watches (unit = ...) keep running.
     /usr/sbin/casebmc-server _prerm || true
+    systemctl disable --now casebmc-server-web.service >/dev/null 2>&1 || true
+    systemctl stop casebmc-server-web-helper.socket >/dev/null 2>&1 || true
 fi
 
 exit 0

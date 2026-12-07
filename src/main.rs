@@ -11,6 +11,7 @@
 //! - [`monitor`]: checks a stack and runs its `on_up` / `on_down`;
 //! - [`state`]: the state file casebmc reads;
 //! - [`doctor`]: checks the host;
+//! - [`web`]: the dashboard, and its helper that runs as root;
 //! - [`docker`], [`systemd`] (over [`dbus`]), [`util`], [`paths`]: the rest.
 
 mod cli;
@@ -28,6 +29,7 @@ mod steps;
 mod systemd;
 mod units;
 mod util;
+mod web;
 
 fn main() {
     std::process::exit(cli::main());

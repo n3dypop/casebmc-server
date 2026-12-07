@@ -9,6 +9,7 @@ use crate::steps::{self, compose, make_dirs};
 use crate::systemd::{self, Target};
 use crate::units::{self, main_target, monitor_unit, stack_unit};
 use crate::util::{local_datetime, run_shown, user_ids};
+use serde_json::{json, Value};
 use std::process::Command;
 use std::time::Duration;
 
@@ -116,6 +117,22 @@ pub fn setup(paths: &Paths, name: &str) -> Result<(), String> {
 /// Logs: the containers' (compose), the journal of the unit, or the
 /// monitor's. `args` go to `docker compose logs` or `journalctl`.
 pub fn logs(paths: &Paths, name: &str, of_monitor: bool, args: &[String]) -> Result<(), String> {
+    run_shown(logs_command(paths, name, of_monitor, args)?, "the logs")
+}
+
+/// The last `lines` lines of the logs (the dashboard's).
+pub fn logs_tail(paths: &Paths, name: &str, of_monitor: bool, lines: u32) -> Result<Command, String> {
+    let s = Stack::load(paths, name)?;
+    let n = lines.to_string();
+    let args: Vec<String> = if s.mode() == Mode::Compose && !of_monitor {
+        vec!["--no-color".into(), "--tail".into(), n]
+    } else {
+        vec!["-n".into(), n, "-o".into(), "short-iso".into()]
+    };
+    logs_command(paths, name, of_monitor, &args)
+}
+
+fn logs_command(paths: &Paths, name: &str, of_monitor: bool, args: &[String]) -> Result<Command, String> {
     let s = Stack::load(paths, name)?;
     let mut c;
     if s.mode() == Mode::Compose && !of_monitor {
@@ -148,7 +165,7 @@ pub fn logs(paths: &Paths, name: &str, of_monitor: bool, args: &[String]) -> Res
         }
     }
     c.args(args);
-    run_shown(c, "the logs")
+    Ok(c)
 }
 
 /// One line per stack.
@@ -168,6 +185,31 @@ pub fn list(paths: &Paths) -> String {
         }
     }
     out
+}
+
+/// Every stack as JSON (the dashboard's list): what `list` shows, and the
+/// monitor's whole state. `running` is empty when unknown (a unit of a
+/// user's manager, asked by another user).
+pub fn list_json(paths: &Paths) -> Value {
+    let stacks = stack::names(paths).into_iter().map(|name| match Stack::load(paths, &name) {
+        Ok(s) => {
+            let schedule = s.mode() == Mode::Schedule;
+            json!({
+                "name": name,
+                "label": s.label(),
+                "description": s.spec.description,
+                "mode": s.mode().word(),
+                "critical": s.spec.critical,
+                "reload": s.spec.reload.is_some(),
+                "schedule": s.spec.schedule,
+                "running": main_target(&s).active_state(),
+                "monitor": state::read(paths, &name),
+                "last_run": if schedule { state::read_json(&paths.last_run(&name)) } else { None },
+            })
+        }
+        Err(e) => json!({ "name": name, "error": e }),
+    });
+    Value::Array(stacks.collect())
 }
 
 /// The stack, its units, its monitor (and its containers).

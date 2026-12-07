@@ -3,7 +3,7 @@
 use crate::install::{self, Source};
 use crate::paths::Paths;
 use crate::util::is_root;
-use crate::{commands, doctor, monitor, secret, state, steps, systemd};
+use crate::{commands, doctor, monitor, secret, state, steps, systemd, web};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
@@ -87,6 +87,17 @@ enum Cmd {
     Check { dir: Option<PathBuf> },
     /// Check what the stacks rely on (Docker's settings, memory cgroup, ...); changes nothing.
     Doctor,
+    /// The dashboard: the stacks and casebmc in a browser (casebmc-server-web.service runs it).
+    Web {
+        /// Address and port to listen on.
+        #[arg(long, default_value = web::DEFAULT_LISTEN)]
+        listen: String,
+    },
+    /// Make a new token for the dashboard's changes and logs, and print it
+    /// (the old one stops working).
+    WebToken,
+    #[command(name = "_web-helper", hide = true)]
+    WebHelper,
     #[command(name = "_before-start", hide = true)]
     BeforeStart { name: String },
     #[command(name = "_compose-up", hide = true)]
@@ -135,6 +146,7 @@ fn run(cli: Cli) -> Result<(), String> {
             | Cmd::Install { .. }
             | Cmd::Remove { .. }
             | Cmd::Secret { .. }
+            | Cmd::WebToken
     );
     // Run by systemd: as root, except _exec (the stack's user).
     let internal = matches!(
@@ -149,6 +161,7 @@ fn run(cli: Cli) -> Result<(), String> {
             | Cmd::MonitorStop { .. }
             | Cmd::Regen
             | Cmd::Prerm
+            | Cmd::WebHelper
     );
     if !is_root() {
         if privileged {
@@ -188,6 +201,9 @@ fn run(cli: Cli) -> Result<(), String> {
             0 => Ok(()),
             n => Err(format!("{} warning{}", n, if n == 1 { "" } else { "s" })),
         },
+        Cmd::Web { listen } => web::run(&listen),
+        Cmd::WebToken => web::new_token(&paths),
+        Cmd::WebHelper => web::helper(&paths),
         Cmd::BeforeStart { name } => steps::before_start(&paths, &name),
         Cmd::ComposeUp { name } => steps::compose_up(&paths, &name),
         Cmd::ComposeDown { name } => steps::compose_down(&paths, &name),

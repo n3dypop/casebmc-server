@@ -2,10 +2,20 @@
 set -e
 
 if [ "$1" = "configure" ]; then
+    systemd-sysusers casebmc-server.conf >/dev/null 2>&1 || true
     systemd-tmpfiles --create casebmc-server.conf >/dev/null 2>&1 || true
     # The stacks' units, as this version writes them.
     /usr/sbin/casebmc-server _regen || true
     systemctl daemon-reload >/dev/null 2>&1 || true
+    # The dashboard: started on a first install (and by the version that
+    # brought it); an upgrade restarts it only if it is enabled.
+    if [ -z "$2" ] || dpkg --compare-versions "$2" lt 1.4.0; then
+        systemctl enable --now casebmc-server-web.service >/dev/null 2>&1 || true
+        echo "casebmc-server: the dashboard is on http://127.0.0.1:8470/; for its changes and logs:" >&2
+        echo "  sudo casebmc-server web-token" >&2
+    elif systemctl is-enabled --quiet casebmc-server-web.service 2>/dev/null; then
+        systemctl restart casebmc-server-web.service >/dev/null 2>&1 || true
+    fi
     # casebmcd reads the drop-in (casebmc.d/20-casebmc-server.toml); a
     # reload is a SIGHUP, so it is done every time (also after a remove,
     # which left casebmcd without it).

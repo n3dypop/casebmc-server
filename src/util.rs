@@ -90,12 +90,14 @@ pub fn make_dir(dir: &Path, mode: u32) -> io::Result<()> {
 }
 
 /// What a command did: success, its last line of output (for logs and the
-/// state's `detail`, at most `MAX_MESSAGE_CHARS`) and its standard output.
+/// state's `detail`, at most `MAX_MESSAGE_CHARS`) and its standard output
+/// and error.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Outcome {
     pub ok: bool,
     pub message: String,
     pub stdout: String,
+    pub stderr: String,
 }
 
 /// Waits for `child` until `timeout`: on its pidfd (no polling), or in
@@ -137,7 +139,7 @@ pub fn run_captured(mut cmd: Command, timeout: Duration) -> Outcome {
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => return Outcome { ok: false, message: format!("cannot run: {}", e), stdout: String::new() },
+        Err(e) => return Outcome { ok: false, message: format!("cannot run: {}", e), stdout: String::new(), stderr: String::new() },
     };
     let (tx, rx) = mpsc::channel();
     let readers: [Option<Box<dyn Read + Send>>; 2] = [
@@ -171,7 +173,8 @@ pub fn run_captured(mut cmd: Command, timeout: Duration) -> Outcome {
         }
     }
     let stdout = String::from_utf8_lossy(&out[0]).into_owned();
-    let text = format!("{}\n{}", stdout, String::from_utf8_lossy(&out[1]));
+    let stderr = String::from_utf8_lossy(&out[1]).into_owned();
+    let text = format!("{}\n{}", stdout, stderr);
     let last: String = text.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("").chars().take(MAX_MESSAGE_CHARS).collect();
     let (ok, message) = match status {
         None => (false, "timed out".into()),
@@ -179,7 +182,7 @@ pub fn run_captured(mut cmd: Command, timeout: Duration) -> Outcome {
         Some(_) if !last.is_empty() => (false, last),
         Some(s) => (false, format!("exit status {}", s.code().map_or("?".into(), |c| c.to_string()))),
     };
-    Outcome { ok, message, stdout }
+    Outcome { ok, message, stdout, stderr }
 }
 
 /// Runs a command with its output going to ours (the terminal, or the
@@ -243,7 +246,7 @@ mod tests {
     fn captured_commands_and_timeouts() {
         assert_eq!(
             run_captured(sh("echo one; echo two >&2; exit 0"), Duration::from_secs(5)),
-            Outcome { ok: true, message: "two".into(), stdout: "one\n".into() }
+            Outcome { ok: true, message: "two".into(), stdout: "one\n".into(), stderr: "two\n".into() }
         );
         assert_eq!(run_captured(sh("exit 3"), Duration::from_secs(5)).message, "exit status 3");
         // The timeout kills the whole group, children included.

@@ -19,8 +19,10 @@ Stacks are written on another machine and sent to the server with
 The copy on your machine is the original; nothing on the server is edited
 by hand.
 
-casebmc-server is an independent project. It has no web interface and
-keeps nothing running but the monitors.
+A [dashboard](#dashboard) shows the stacks and casebmc in a browser, and
+starts, stops and restarts them.
+
+casebmc-server is an independent project.
 
 ## Install
 
@@ -229,12 +231,58 @@ casebmc-server install <name> [--file <tar> | --dir <dir>]
 casebmc-server remove <name> [--force] [--purge]
 casebmc-server check [<dir>]           check a stack directory, or every installed stack
 casebmc-server doctor                  check the host; changes nothing
+casebmc-server web [--listen <addr>]   the dashboard (casebmc-server-web.service runs it)
+casebmc-server web-token               a new token for the dashboard, printed once
 ```
 
 `start` and `stop` also decide whether the stack starts at boot. A unit
 stack's `stop` stops (and disables) its unit; `remove` leaves the unit
 running and only stops watching it. A stack whose `stack.toml` no longer
 loads is removed with `--force`.
+
+## Dashboard
+
+`casebmc-server-web.service` serves a page on `http://127.0.0.1:8470/`:
+
+- the stacks: whether they run, the monitor's state, its values, the last
+  scheduled run; start, stop, restart, reload, run now, and their logs;
+- casebmc: the readings (temperature, fan, memory, disks, network, UPS),
+  their history, its settings and actions (fans, LEDs, OLED, reboot).
+
+It runs as the user `casebmc-server-web`, which is in the casebmc group to
+use casebmcd's socket. Starting, stopping and logs are done by a helper
+that runs as root, started by systemd for each request on a socket only
+that user may use (`casebmc-server-web-helper.socket`). Installing stacks,
+secrets and removing stay with the command.
+
+Reading is open to whoever reaches the page, casebmc's readings included
+(whatever casebmc's own `http` settings say). Changes and logs need the
+dashboard's token: `sudo casebmc-server web-token` makes one and prints it
+(running it again replaces it). Enter it on the page; it stays in that
+browser tab. It goes in a header, not a cookie, so no other site can use
+it. The token is kept in `/etc/casebmc-server/web-token`, readable by root
+and the dashboard only: it is not casebmc's API token, which the casebmc
+group may read. With it, the page also changes casebmc's settings and runs
+its actions (reboot among them), as `casebmc` does. A critical stack is
+stopped with the command (`--force`) only.
+
+To open it from other machines, put it behind a reverse proxy that only
+the tailnet (or your LAN) reaches. With Caddy:
+
+```
+http://bmc.example.ts.net {
+	reverse_proxy 127.0.0.1:8470
+}
+```
+
+To listen elsewhere, `sudo systemctl edit casebmc-server-web` and set
+`ExecStart=` then `ExecStart=/usr/sbin/casebmc-server web --listen ADDRESS:PORT`.
+`sudo systemctl disable --now casebmc-server-web` turns it off (its
+helper's socket is started with it).
+
+Other dashboards (Glance, Homepage) can show the stacks from
+`GET /api/v1/summary`: `{"ok": true, "data": {"version", "up", "total",
+"stacks": [...], "casebmc": {...}}}`.
 
 ## The daily upgrade
 
@@ -262,6 +310,8 @@ Removing the stack leaves unattended-upgrades off: delete
 | `/etc/systemd/system/casebmc-server-monitor@<name>.service` | the monitor |
 | `/run/casebmc-server/<name>.json` | the monitor's state (casebmc reads it) |
 | `/var/lib/casebmc-server/<name>/` | `STATE_DIR` (`data/`) and the last scheduled run |
+| `/etc/casebmc-server/web-token` | the dashboard's token |
+| `/run/casebmc-server/web-helper.sock` | the dashboard's helper |
 
 Purging the package removes the units, the states and the last runs. The
 stacks, their secrets and their `STATE_DIR` stay.

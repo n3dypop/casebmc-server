@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>casebmc-server</title>
+<style>
+:root{color-scheme:dark}
+body{margin:0;font:16px system-ui,sans-serif;background:#111;color:#eee}
+header{padding:12px 16px;background:#222;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+main{padding:12px;display:grid;grid-template-columns:minmax(0,1fr);gap:12px}
+#cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px}
+section,details{background:#1c1c1c;border-radius:8px;padding:12px}
+h2,summary{margin:0 0 8px;font-size:14px;color:#9ab;text-transform:uppercase;letter-spacing:.05em}
+summary{cursor:pointer;margin:0}
+.v{font-size:28px;font-weight:600}.s{color:#aaa;font-size:13px;white-space:pre-line}.warn{color:#f66}
+.bar{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:8px}
+button,select,input{font:inherit;font-size:14px;background:#2a2a2a;color:#eee;border:1px solid #444;border-radius:6px;padding:4px 8px}
+button.on{background:#345;border-color:#579}
+button.danger{border-color:#a44}
+button:disabled{opacity:.5}
+label{font-size:14px;color:#ccc}
+#charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:12px}
+.chart h3{margin:0 0 4px;font-size:13px;font-weight:500;color:#ccc;display:flex;justify-content:space-between}
+.chart svg{width:100%;height:120px;background:#151515;border-radius:4px}
+table{border-collapse:collapse;width:100%;font-size:14px}
+th{text-align:left;color:#9ab;font-weight:500;font-size:13px;padding:4px 6px;border-bottom:1px solid #333}
+td{padding:6px;border-bottom:1px solid #2a2a2a;vertical-align:top}
+#settings td:first-child{color:#aaa;white-space:nowrap}
+.wide{overflow-x:auto}
+.st{font-weight:600}.st.up{color:#6c6}.st.down{color:#f66}.st.other{color:#fc6}
+.acts{display:flex;gap:4px;flex-wrap:wrap}
+#msg{min-height:1.2em;font-size:14px}
+#log{max-height:420px;overflow:auto;margin:0;font:12px ui-monospace,monospace;white-space:pre-wrap;background:#151515;padding:8px;border-radius:4px}
+#events{max-height:240px;overflow:auto;font:12px ui-monospace,monospace;white-space:pre}
+@media (max-width:640px){
+#stacks th{display:none}
+#stacks tr{display:block;border-bottom:1px solid #333;padding:6px 0}
+#stacks td{display:block;border:0;padding:2px 6px}
+#stacks td[data-label]::before{content:attr(data-label) ": ";color:#9ab}
+}
+</style></head>
+<body><header><div><b id="host">casebmc-server</b> <span id="model" class="s"></span></div>
+<div class="bar" style="margin:0"><input id="token" type="password" placeholder="token" autocomplete="off" size="20"><button id="login">Use token</button><button id="logout" hidden>Forget token</button></div></header>
+<main>
+<div id="msg" class="s">Reading is open. Changes and logs need the dashboard's token (<code>sudo casebmc-server web-token</code>); it stays in this browser tab only.</div>
+<section><h2>Stacks</h2>
+<div class="wide"><table id="stacks"><tr><td class="s">loading…</td></tr></table></div>
+<div id="logbox" hidden>
+<div class="bar" style="margin-top:12px"><b id="logname"></b>
+<label><input type="checkbox" id="logmon"> monitor</label>
+<select id="loglines"><option>100</option><option selected>200</option><option>500</option><option>2000</option></select>
+<button id="logrefresh">Refresh</button><button id="logclose">Close</button></div>
+<pre id="log"></pre></div>
+</section>
+<div id="cards"><section><h2>casebmc</h2><div class="s">loading…</div></section></div>
+<section><h2>History</h2>
+<div class="bar" id="ranges"></div>
+<div class="bar" id="series"></div>
+<div id="charts"></div>
+<div class="bar"><button id="csv">Download CSV</button><span class="s" id="hinfo"></span></div>
+</section>
+<details id="control"><summary>casebmc settings and actions</summary>
+<p class="s" id="needtoken">Use the token first.</p>
+<div id="panel" hidden>
+<table id="settings"></table>
+<h2 style="margin-top:12px">Actions</h2>
+<div class="bar" id="actions"></div>
+<h2 style="margin-top:12px">Recent events</h2>
+<div id="events"></div>
+</div>
+</details>
+</main>
+<script src="/app.js"></script></body></html>

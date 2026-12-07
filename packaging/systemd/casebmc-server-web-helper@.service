@@ -1,0 +1,13 @@
+[Unit]
+Description=casebmc-server dashboard helper (one request)
+Documentation=https://github.com/n3dypop/casebmc-server
+CollectMode=inactive-or-failed
+
+[Service]
+# Reads one request (start, stop, restart, reload, run or logs of a stack)
+# and does it as root, as the casebmc-server command would.
+ExecStart=/usr/sbin/casebmc-server _web-helper
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+RuntimeMaxSec=15min

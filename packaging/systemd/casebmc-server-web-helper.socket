@@ -1,0 +1,15 @@
+[Unit]
+Description=casebmc-server dashboard helper (start, stop and logs of the stacks)
+Documentation=https://github.com/n3dypop/casebmc-server
+PartOf=casebmc-server-web.service
+
+# Started with casebmc-server-web.service (Wants=), so disabling that is enough.
+
+[Socket]
+# Only the dashboard's user may ask; each request starts a helper as root.
+ListenStream=/run/casebmc-server/web-helper.sock
+SocketUser=root
+SocketGroup=casebmc-server-web
+SocketMode=0660
+Accept=yes
+MaxConnections=8
