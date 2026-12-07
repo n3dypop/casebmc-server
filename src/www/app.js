@@ -16,9 +16,10 @@ const ago = (secs) => {
   if (d < 86400) return Math.floor(d / 3600) + ' h ago';
   return Math.floor(d / 86400) + ' d ago';
 };
+const span = (secs) => (secs < 3600 ? Math.round(secs / 60) + ' min' : secs < 86400 ? (secs / 3600).toFixed(1) + ' h' : (secs / 86400).toFixed(1) + ' d');
 let token = sessionStorage.getItem('casebmc-server-token') || '';
 let status = null;
-let stacks = [];
+let stacks = null;
 let host = 'casebmc-server';
 let version = '';
 // Stacks with an operation going (name -> op): their buttons stay off across redraws.
@@ -27,29 +28,28 @@ let unit = 'C';
 const toUnit = (c) => (unit === 'F' ? c * 9 / 5 + 32 : c);
 const tText = (c) => (c == null ? '--' : toUnit(c).toFixed(unit === 'F' ? 0 : 1) + '°' + unit);
 
-// --- Icons (drawn here, no icon font or emoji) ------------------------------
+// --- Icons (drawn here, one stroke) --------------------------------------
 const ICONS = {
-  ok: ['c', 'M5 8.3l2 2 4-4.5'],
-  bad: ['c', 'M5.7 5.7l4.6 4.6M10.3 5.7l-4.6 4.6'],
-  info: ['c', 'M8 4.8V8l2.2 1.5'],
-  idle: ['c', 'M5.5 8h5'],
-  warn: ['', 'M8 2.2l6.3 11.3H1.7zM8 6.6v3.2M8 11.6v.1'],
+  ok: 'M8 1.6a6.4 6.4 0 1 1 0 12.8A6.4 6.4 0 0 1 8 1.6zM5 8.3l2 2 4-4.5',
+  bad: 'M8 1.6a6.4 6.4 0 1 1 0 12.8A6.4 6.4 0 0 1 8 1.6zM5.7 5.7l4.6 4.6M10.3 5.7l-4.6 4.6',
+  info: 'M8 1.6a6.4 6.4 0 1 1 0 12.8A6.4 6.4 0 0 1 8 1.6zM8 4.8V8l2.2 1.5',
+  idle: 'M8 1.6a6.4 6.4 0 1 1 0 12.8A6.4 6.4 0 0 1 8 1.6zM5.5 8h5',
+  warn: 'M8 2.2l6.3 11.3H1.7zM8 6.6v3.2M8 11.6v.1',
+  x: 'M4 4l8 8M12 4l-8 8',
 };
-function icon(kind, size) {
-  const [circle, d] = ICONS[kind] || ICONS.idle;
-  const s = svgEl('svg', { viewBox: '0 0 16 16', width: size || 14, height: size || 14, fill: 'none', stroke: 'currentColor', 'stroke-width': '1.6', 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true' });
-  if (circle) s.append(svgEl('circle', { cx: 8, cy: 8, r: 6.4 }));
-  s.append(svgEl('path', { d }));
+function icon(kind) {
+  const s = svgEl('svg', { class: 'i', viewBox: '0 0 16 16', 'aria-hidden': 'true' });
+  s.append(svgEl('path', { d: ICONS[kind] || ICONS.idle }));
   return s;
 }
-const badge = (level, text) => el('span', { className: 'badge k-' + level }, icon(level), text);
+const stateWord = (level, text) => el('span', { className: 'state k-' + level }, icon(level), text);
 
-// --- Feedback: toasts, the confirm dialog, the live indicator ---------------
+// --- Feedback: toasts and the live indicator --------------------------------
 function toast(text, kind) {
   kind = kind || 'ok';
-  const close = el('button', { type: 'button', textContent: '×', title: 'Dismiss' });
+  const close = el('button', { type: 'button', className: 'quiet', title: 'Dismiss' }, icon('x'));
   close.setAttribute('aria-label', 'Dismiss');
-  const t = el('div', { className: 'toast lv-' + kind }, icon(kind === 'bad' ? 'bad' : kind === 'info' ? 'info' : 'ok', 16), el('p', { textContent: text }), close);
+  const t = el('div', { className: 'toast' }, el('span', { className: 'k-' + kind }, icon(kind)), el('p', { textContent: text }), close);
   close.onclick = () => t.remove();
   const box = $('toasts');
   box.append(t);
@@ -58,22 +58,8 @@ function toast(text, kind) {
   if (kind !== 'bad') setTimeout(() => t.remove(), 5000);
 }
 
-function ask(title, text, ok, danger) {
-  return new Promise((done) => {
-    const d = $('ask');
-    $('asktitle').textContent = title;
-    $('asktext').textContent = text;
-    $('askok').textContent = ok;
-    $('askok').className = danger ? 'danger-fill' : 'primary';
-    d.returnValue = '';
-    d.onclose = () => done(d.returnValue === 'ok');
-    d.showModal();
-  });
-}
-
-let lastOk = 0;
 function live(ok, text) {
-  $('live').className = 'live ' + (ok ? 'on' : 'off');
+  $('live').className = 'live' + (ok ? '' : ' off');
   $('livetext').textContent = text;
 }
 
@@ -107,21 +93,28 @@ async function api(path, body) {
   return j.data;
 }
 
-// --- Attention: what is wrong, at the top of the page ------------------------
+// --- What is wrong: in the rail, and listed above the work areas ------------
 let stackAlerts = [];
 let sysAlerts = [];
 let shownAlerts = '';
 function drawAlerts() {
   const all = stackAlerts.concat(sysAlerts);
   document.title = (all.length ? '(' + all.length + ') ' : '') + (host === 'casebmc-server' ? host : host + ' · casebmc-server');
-  const key = JSON.stringify(all);
+  const key = JSON.stringify([all, !!(stacks && status)]);
   if (key === shownAlerts) return;
   shownAlerts = key;
+  const ov = $('overall');
+  if (all.length) {
+    ov.className = 'overall k-bad';
+    ov.replaceChildren(icon('bad'), el('a', { href: '#alerts', textContent: all.length === 1 ? '1 problem' : all.length + ' problems' }));
+  } else if (stacks && status) {
+    ov.className = 'overall k-ok';
+    ov.replaceChildren(icon('ok'), 'All clear');
+  } else ov.replaceChildren();
   const box = $('alerts');
   box.hidden = !all.length;
-  box.setAttribute('role', 'status');
   if (!all.length) { box.replaceChildren(); return; }
-  box.replaceChildren(icon('warn', 18), el('div', {},
+  box.replaceChildren(icon('warn'), el('div', {},
     el('strong', { textContent: all.length === 1 ? 'Needs attention' : all.length + ' things need attention' }),
     el('ul', {}, ...all.map((t) => el('li', { textContent: t })))));
 }
@@ -130,23 +123,29 @@ function drawAlerts() {
 const ACTIVE = ['active', 'activating', 'reloading'];
 const LEVEL = { up: 'ok', down: 'bad', starting: 'info', stopping: 'info', stopped: 'idle' };
 const DOING = { start: 'Starting', stop: 'Stopping', restart: 'Restarting', reload: 'Reloading', run: 'Running' };
+// The operation waiting for its second press, and where focus goes on redraw.
+let confirming = null;
+let focusKey = '';
 
 async function loadStacks() {
   try {
     stacks = await get('/api/v1/stacks');
     drawStacks();
   } catch (e) {
-    if (e.network) live(false, 'Offline · retrying');
-    $('stacks').replaceChildren(el('p', { className: 'k-bad', textContent: 'Stacks unavailable: ' + e.message }));
+    if (e.network) live(false, 'Offline, retrying');
+    $('stacks').replaceChildren(el('div', { className: 'srow' }, el('p', { className: 'k-bad', style: 'grid-column:1/-1;margin:0', textContent: 'Stacks unavailable: ' + e.message })));
   }
 }
 
 function drawStacks() {
-  const focused = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.key : '';
+  if (!stacks) return;
+  const active = document.activeElement;
+  const want = focusKey || (active && active.dataset ? active.dataset.key : '');
+  focusKey = '';
   const counts = {};
   stackAlerts = [];
   if (!stacks.length) {
-    $('stacks').replaceChildren(el('p', { className: 's', textContent: 'No stacks installed yet. Add one with `casebmc-server install`.' }));
+    $('stacks').replaceChildren(el('div', { className: 'srow' }, el('p', { className: 's', style: 'grid-column:1/-1;margin:0', textContent: 'No stacks installed yet. Install one on the Pi with `sudo casebmc-server install <name>`.' })));
     $('stacksum').textContent = '';
     drawAlerts();
     return;
@@ -154,49 +153,70 @@ function drawStacks() {
   $('stacks').replaceChildren(...stacks.map((s) => {
     const word = s.error ? 'error' : (s.monitor && s.monitor.state) || 'no report';
     counts[word] = (counts[word] || 0) + 1;
-    return stackCard(s, word);
+    return stackRow(s, word);
   }));
   const order = ['up', 'starting', 'stopping', 'stopped', 'down', 'error'];
   const parts = Object.keys(counts).sort((a, b) => order.indexOf(a) - order.indexOf(b)).map((k) => counts[k] + ' ' + k);
-  $('stacksum').textContent = counts.up === stacks.length ? 'all ' + stacks.length + ' up' : parts.join(' · ');
-  if (focused) {
-    const b = $('stacks').querySelector('[data-key="' + CSS.escape(focused) + '"]');
+  $('stacksum').textContent = counts.up === stacks.length ? 'all ' + stacks.length + ' up' : parts.join(', ');
+  if (want) {
+    const b = $('stacks').querySelector('[data-key="' + CSS.escape(want) + '"]');
     if (b && !b.disabled) b.focus();
   }
   drawAlerts();
 }
 
-function stackCard(s, word) {
-  const head = (level, text) => el('div', { className: 'stack-head' },
-    el('div', { className: 'stack-name' }, el('h3', { textContent: s.name }), s.description ? el('div', { className: 's', textContent: s.description }) : ''),
-    badge(level, text));
+function stackRow(s, word) {
+  const name = el('div', { className: 'sname' }, el('h3', { textContent: s.name }), s.description ? el('div', { className: 's', textContent: s.description }) : '');
   if (s.error) {
     stackAlerts.push(s.name + ': ' + s.error);
-    return el('article', { className: 'stack lv-bad' }, head('bad', 'error'), el('p', { className: 'detail', textContent: s.error }));
+    return el('div', { className: 'srow lv-bad' }, stateWord('bad', 'error'), name, el('div', { className: 'info' }, el('p', { textContent: s.error })));
   }
   const m = s.monitor || {};
   const level = m.state ? LEVEL[m.state] || 'warn' : 'idle';
   if (m.state === 'down') stackAlerts.push(s.name + ' is down' + (m.detail ? ': ' + m.detail : ''));
   else if (level === 'warn') stackAlerts.push(s.name + ': ' + m.state + (m.detail ? ' (' + m.detail + ')' : ''));
 
-  const meta = el('div', { className: 'meta' }, el('span', { className: 'chip', textContent: s.mode }),
-    el('span', { className: 'chip', textContent: 'service ' + (s.running || 'unknown') }));
-  if (s.critical) meta.append(el('span', { className: 'chip', textContent: 'critical', title: 'Stopped with the command only' }));
-  if (s.schedule) meta.append(el('span', { className: 'chip', textContent: 'at ' + s.schedule }));
+  const meta = el('div', { className: 'meta' }, el('span', { textContent: s.mode }), el('span', { textContent: 'service ' + (s.running || 'unknown') }));
+  if (s.schedule) meta.append(el('span', { textContent: 'runs at ' + s.schedule }));
+  if (s.critical) meta.append(el('span', { textContent: 'critical', title: 'Stopped with the command only' }));
+  name.append(meta);
 
   const kv = el('dl', { className: 'kv' });
   const pair = (k, v, title) => kv.append(el('dt', { textContent: k }), el('dd', { textContent: v, title: title || '' }));
   for (const [k, v] of Object.entries(m.values || {})) pair(k, typeof v === 'string' ? v : JSON.stringify(v));
-  if (s.last_run) pair('last run', ago(s.last_run.time) + ': ' + (s.last_run.ok ? 'done' : 'failed (' + (s.last_run.result || '?') + ')'), when(s.last_run.time));
+  if (s.last_run) pair('last run', ago(s.last_run.time) + ', ' + (s.last_run.ok ? 'done' : 'failed (' + (s.last_run.result || '?') + ')'), when(s.last_run.time));
   if (m.since) pair('since', ago(m.since), when(m.since));
+  const info = el('div', { className: 'info' }, m.detail ? el('p', { textContent: m.detail }) : '', kv.childElementCount ? kv : '');
 
-  return el('article', { className: 'stack lv-' + level }, head(level, word), meta,
-    m.detail ? el('p', { className: 'detail', textContent: m.detail }) : '',
-    kv.childElementCount ? kv : '', buttons(s));
+  return el('div', { className: 'srow' + (level === 'bad' || level === 'warn' ? ' lv-' + level : '') }, stateWord(level, word), name, info, buttons(s));
+}
+
+function clearConfirm() {
+  if (confirming) clearTimeout(confirming.timer);
+  confirming = null;
+}
+// The first press of a stop or restart asks, in place, for a second one.
+function askFirst(s, what, text, ok, danger) {
+  clearConfirm();
+  confirming = { name: s.name, what, text, ok, danger, timer: setTimeout(() => { confirming = null; drawStacks(); }, 10000) };
+  focusKey = s.name + ':confirm';
+  drawStacks();
 }
 
 function buttons(s) {
   const box = el('div', { className: 'acts' });
+  if (!token) return box;
+  if (confirming && confirming.name === s.name) {
+    const c = confirming;
+    const yes = el('button', { type: 'button', className: c.danger ? 'go-danger' : 'press', textContent: c.ok });
+    yes.dataset.key = s.name + ':confirm';
+    yes.onclick = () => { clearConfirm(); op(s, c.what); };
+    const no = el('button', { type: 'button', textContent: 'Cancel' });
+    no.dataset.key = s.name + ':cancel';
+    no.onclick = () => { clearConfirm(); focusKey = s.name + ':' + c.what; drawStacks(); };
+    box.append(el('span', { className: 'ask', textContent: c.text }), yes, no);
+    return box;
+  }
   const doing = busy.get(s.name);
   const add = (what, label, fn, danger) => {
     const b = el('button', { type: 'button', className: danger ? 'danger' : '', disabled: !!doing });
@@ -205,25 +225,28 @@ function buttons(s) {
     b.onclick = fn;
     box.append(b);
   };
-  if (!token) {
-    box.append(el('span', { className: 's', textContent: 'Use the token to start, stop or read logs.' }));
-    return box;
-  }
   // `running` is unknown ('') for a unit of a user's manager: offer both.
   const active = ACTIVE.includes(s.running), known = s.running !== '';
   if (s.mode === 'schedule') add('run', 'Run now', () => op(s, 'run'));
   if (!active || !known) add('start', 'Start', () => op(s, 'start'));
-  if (s.mode !== 'schedule' && (active || !known)) add('restart', 'Restart', () => op(s, 'restart', ['Restart ' + s.name + '?', 'Its service stops and starts again.', 'Restart']));
+  if (s.mode !== 'schedule' && (active || !known)) add('restart', 'Restart', () => askFirst(s, 'restart', 'Restart ' + s.name + '? Its service stops and starts again.', 'Restart'));
   if (s.reload && (active || !known)) add('reload', 'Reload', () => op(s, 'reload'));
   add('logs', 'Logs', () => openLogs(s.name));
-  if ((active || !known) && !s.critical) add('stop', 'Stop', () => op(s, 'stop', ['Stop ' + s.name + '?', 'Its monitor runs on_down first, and it no longer starts at boot.', 'Stop', true]), true);
+  if ((active || !known) && !s.critical) add('stop', 'Stop', () => askFirst(s, 'stop', 'Stop ' + s.name + '? Its monitor runs on_down first, and it no longer starts at boot.', 'Stop', true), true);
   return box;
 }
 
-async function op(s, what, confirmWith) {
+$('stacks').addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape' || !confirming) return;
+  focusKey = confirming.name + ':' + confirming.what;
+  clearConfirm();
+  drawStacks();
+});
+
+async function op(s, what) {
   if (busy.has(s.name)) return;
-  if (confirmWith && !(await ask(...confirmWith))) return;
   busy.set(s.name, what);
+  focusKey = s.name + ':logs';
   drawStacks();
   try {
     const out = await api('/api/v1/stacks/' + s.name + '/' + what, {});
@@ -239,11 +262,11 @@ async function op(s, what, confirmWith) {
 let logOf = '';
 async function loadLogs() {
   if (!logOf) return;
-  $('logname').textContent = 'Logs: ' + logOf;
+  $('logname').textContent = 'Logs of ' + logOf;
   $('log').textContent = 'loading…';
   try {
     const q = '?lines=' + $('loglines').value + ($('logmon').checked ? '&monitor=1' : '');
-    $('log').textContent = (await api('/api/v1/stacks/' + logOf + '/logs' + q)) || 'no lines';
+    $('log').textContent = (await api('/api/v1/stacks/' + logOf + '/logs' + q)) || 'No lines yet.';
   } catch (e) {
     $('log').textContent = e.message + (e.output ? '\n' + e.output : '');
   }
@@ -266,29 +289,176 @@ $('logclose').onclick = () => {
   if (back) back.focus();
 };
 
-// --- casebmc readings --------------------------------------------------------
-// The "more" parts of the cards that are open, so a redraw keeps them open.
-const openMore = new Set();
-function card(o) {
-  const c = el('section', { className: 'card' + (o.level ? ' lv-' + o.level : '') });
-  c.append(el('div', { className: 'card-top' }, el('h3', { textContent: o.title }), o.tag ? el('span', { className: 'tag badge k-' + o.level, textContent: o.tag }) : ''));
-  c.append(el('div', { className: 'v' }, o.value, o.unit ? el('small', { textContent: o.unit }) : ''));
-  if (o.meter != null) {
-    const m = el('div', { className: 'meter' }, el('span'));
-    m.setAttribute('aria-hidden', 'true');
-    m.firstChild.style.transform = 'scaleX(' + Math.max(0, Math.min(1, o.meter)) + ')';
-    c.append(m);
-  }
-  if (o.sub) c.append(el('div', { className: 's', textContent: o.sub }));
-  if (o.more) {
-    const d = el('details', { open: openMore.has(o.title) }, el('summary', { textContent: o.moreName || 'More' }), el('div', { textContent: o.more }));
-    d.ontoggle = () => { if (d.open) openMore.add(o.title); else openMore.delete(o.title); };
-    c.append(d);
-  }
-  return c;
-}
+// --- Readings: one row per channel, its value and its own trace --------------
 const pct = (x) => x.toFixed(0);
 const level = (x, warn, bad) => (x >= bad ? 'bad' : x >= warn ? 'warn' : '');
+const RANGES = [['5 min', 300], ['30 min', 1800], ['1 h', 3600], ['6 h', 21600], ['24 h', 86400]];
+const CSV_KEYS = ['cpu_temperature', 'cpu_percent', 'memory_percent', 'fan_rpm', 'fan_level', 'net_rx_bps', 'net_tx_bps', 'battery_percent'];
+let range = 3600;
+let samples = [];
+
+function readingsOf(d) {
+  const s = d.system, f = d.fan, out = [];
+  const freq = s.cpu_freq_mhz != null ? (s.cpu_freq_mhz / 1000).toFixed(2) + ' GHz, ' : '';
+  out.push({ key: 'cpu', name: 'CPU', sub: freq + 'load ' + s.load.map((x) => x.toFixed(2)).join(' '), value: pct(s.cpu_percent), unit: '%', level: level(s.cpu_percent, 85, 95), series: [{ k: 'cpu_percent', fmt: (x) => pct(x) + '%' }] });
+  const t = s.cpu_temperature;
+  const tl = t == null ? '' : level(t, 70, 80);
+  out.push({ key: 'temp', name: 'Temperature', sub: s.nvme_temperature != null ? 'NVMe ' + tText(s.nvme_temperature) : 'CPU', value: tText(t), level: tl, tag: tl === 'bad' ? 'hot' : tl ? 'warm' : '', series: [{ k: 'cpu_temperature', fmt: tText, map: toUnit }] });
+  out.push({ key: 'mem', name: 'Memory', sub: fmtBytes(s.memory_used) + ' of ' + fmtBytes(s.memory_total) + (s.swap_used ? ', swap ' + fmtBytes(s.swap_used) : ''), value: pct(s.memory_percent), unit: '%', level: level(s.memory_percent, 85, 95), series: [{ k: 'memory_percent', fmt: (x) => pct(x) + '%' }] });
+  out.push({ key: 'fan', name: 'Fan', sub: [f.rpm != null ? f.rpm + ' RPM' : '', f.gpio_fan_on != null ? 'case fans ' + (f.gpio_fan_on ? 'on' : 'off') : ''].filter(Boolean).join(', ') || f.controller, value: f.level_name, level: f.stalled || f.failsafe ? 'bad' : '', tag: f.stalled ? 'stalled' : f.failsafe ? 'failsafe' : '', series: [{ k: 'fan_rpm', fmt: (x) => x.toFixed(0) + ' RPM' }, { k: 'fan_level', fmt: (x) => 'level ' + x.toFixed(0) }] });
+  for (const k of s.disks) {
+    if (!k.mounted) continue;
+    const lv = level(k.percent, 85, 95);
+    out.push({ key: 'disk:' + k.name, name: 'Disk ' + k.name, sub: fmtBytes(k.fs_used) + ' of ' + fmtBytes(k.fs_total) + (k.temperature != null ? ', ' + tText(k.temperature) : ''), value: pct(k.percent), unit: '%', level: lv, tag: lv ? 'almost full' : '', bar: k.percent / 100 });
+  }
+  out.push({ key: 'rx', name: 'Download', sub: 'all interfaces', value: fmtBytes(s.net_rx_bps), unit: '/s', series: [{ k: 'net_rx_bps', fmt: (x) => fmtBytes(x) + '/s' }] });
+  out.push({ key: 'tx', name: 'Upload', sub: 'all interfaces', value: fmtBytes(s.net_tx_bps), unit: '/s', series: [{ k: 'net_tx_bps', fmt: (x) => fmtBytes(x) + '/s' }] });
+  if (d.ups) {
+    const u = d.ups;
+    out.push({ key: 'bat', name: 'Battery', sub: (u.charging ? 'charging' : u.on_battery ? 'discharging' : 'idle') + (u.runtime_secs ? ', ' + Math.round(u.runtime_secs / 60) + ' min left' : ''), value: String(u.percent), unit: '%', level: u.on_battery ? (u.percent <= 20 ? 'bad' : 'warn') : '', tag: u.on_battery ? 'on battery' : '', series: [{ k: 'battery_percent', fmt: (x) => pct(x) + '%' }] });
+  }
+  return out;
+}
+
+const rows = new Map();
+let built = '';
+function drawReadings(list) {
+  const keys = list.map((r) => r.key).join('|');
+  if (keys !== built) {
+    built = keys;
+    rows.clear();
+    $('readings').replaceChildren(...list.map((r) => {
+      const o = { sub: el('span', { className: 's' }), value: el('div', { className: 'rvalue' }), trace: el('div', { className: 'rtrace' }), range: el('div', { className: 'rrange' }) };
+      o.row = el('div', { className: 'rrow' }, el('div', { className: 'rlabel' }, el('h3', { textContent: r.name }), o.sub), o.value, o.trace, o.range);
+      rows.set(r.key, o);
+      return o.row;
+    }));
+  }
+  for (const r of list) {
+    const o = rows.get(r.key);
+    const first = !o.spec;
+    o.spec = r;
+    o.row.className = 'rrow' + (r.level ? ' lv-' + r.level : '');
+    o.sub.textContent = r.sub || '';
+    o.value.replaceChildren(r.value, r.unit ? el('small', { textContent: r.unit }) : '', r.tag ? el('span', { className: 'tag', textContent: r.tag }) : '');
+    if (r.bar != null) {
+      if (!o.bar) { o.bar = el('span'); o.trace.replaceChildren(el('div', { className: 'bar' }, o.bar)); }
+      o.bar.style.transform = 'scaleX(' + Math.max(0, Math.min(1, r.bar)) + ')';
+    } else if (first) drawTrace(o);
+  }
+}
+
+function drawTrace(o) {
+  const r = o.spec;
+  if (!r || r.bar != null) return;
+  const ser = r.series.find((x) => samples.some((p) => p[x.k] != null));
+  const data = ser ? samples.filter((p) => p[ser.k] != null) : [];
+  if (data.length < 2) {
+    o.trace.replaceChildren(el('div', { className: 'none', textContent: samples.length && !ser ? 'not recorded by casebmcd' : 'collecting, the trace starts after a few readings' }));
+    o.range.textContent = '';
+    return;
+  }
+  // A trace shorter than the range (casebmcd started lately) fills the width.
+  const now = Date.now() / 1000, t0 = Math.max(now - range, data[0].t), width = Math.max(now - t0, 1);
+  const W = 300, H = 44;
+  const val = (p) => (ser.map ? ser.map(p[ser.k]) : p[ser.k]);
+  let low = data[0], high = data[0];
+  for (const p of data) { if (val(p) < val(low)) low = p; if (val(p) > val(high)) high = p; }
+  let lo = val(low), hi = val(high);
+  if (hi - lo < 1e-9) { lo -= 1; hi += 1; }
+  const pad = (hi - lo) * 0.12; lo -= pad; hi += pad;
+  const x = (t) => (((t - t0) / width) * W).toFixed(1);
+  const y = (v) => (H - 2 - ((v - lo) / (hi - lo)) * (H - 4)).toFixed(1);
+  const pts = data.map((p) => x(p.t) + ',' + y(val(p))).join(' ');
+  const lowText = ser.fmt(low[ser.k]), highText = ser.fmt(high[ser.k]);
+  const rest = lowText === highText ? 'steady at ' + lowText + '\nover ' + span(now - t0) : 'high ' + highText + '\nlow ' + lowText;
+  const svg = svgEl('svg', { viewBox: '0 0 ' + W + ' ' + H, preserveAspectRatio: 'none', role: 'img', 'aria-label': r.name + ' over the last ' + span(now - t0) + ': ' + rest.replace('\n', ', ') });
+  svg.append(svgEl('line', { class: 'base', x1: 0, x2: W, y1: H - 0.5, y2: H - 0.5, 'vector-effect': 'non-scaling-stroke' }));
+  svg.append(svgEl('polygon', { class: 'fill', points: x(data[0].t) + ',' + H + ' ' + pts + ' ' + x(data[data.length - 1].t) + ',' + H }));
+  svg.append(svgEl('polyline', { class: 'line', points: pts, 'vector-effect': 'non-scaling-stroke' }));
+  const cur = svgEl('line', { class: 'cursor', x1: 0, x2: 0, y1: 0, y2: H, visibility: 'hidden', 'vector-effect': 'non-scaling-stroke' });
+  svg.append(cur);
+  // Pointing at a trace shows the reading at that time, where low and high were.
+  svg.onpointermove = (e) => {
+    const b = svg.getBoundingClientRect();
+    const t = t0 + ((e.clientX - b.left) / b.width) * width;
+    let best = data[0];
+    for (const p of data) if (Math.abs(p.t - t) < Math.abs(best.t - t)) best = p;
+    cur.setAttribute('x1', x(best.t));
+    cur.setAttribute('x2', x(best.t));
+    cur.setAttribute('visibility', 'visible');
+    o.range.textContent = ser.fmt(best[ser.k]) + '\nat ' + clock(best.t);
+  };
+  svg.onpointerleave = () => { cur.setAttribute('visibility', 'hidden'); o.range.textContent = rest; };
+  o.trace.replaceChildren(svg);
+  o.range.textContent = rest;
+}
+
+async function loadHistory() {
+  try {
+    samples = await get('/api/v1/history?seconds=' + range + '&points=300');
+    $('hinfo').textContent = samples.length > 1
+      ? 'Traces cover ' + span(samples[samples.length - 1].t - samples[0].t) + ' (' + samples.length + ' points), kept in memory by casebmcd from its last start.'
+      : 'casebmcd keeps the traces in memory from its last start; they fill in as it reads.';
+  } catch (e) {
+    samples = [];
+    $('hinfo').textContent = 'Traces unavailable: ' + e.message;
+  }
+  for (const o of rows.values()) drawTrace(o);
+}
+
+function buildRanges() {
+  $('ranges').replaceChildren(...RANGES.map(([name, secs]) => {
+    const b = el('button', { type: 'button', textContent: name });
+    b.setAttribute('aria-pressed', String(secs === range));
+    b.onclick = () => { range = secs; buildRanges(); loadHistory(); $('ranges').querySelector('[aria-pressed=true]').focus(); };
+    return b;
+  }));
+}
+
+$('csv').onclick = async () => {
+  let data;
+  try { data = await get('/api/v1/history?seconds=' + range); } catch (e) { toast('CSV: ' + e.message, 'bad'); return; }
+  const lines = [['time'].concat(CSV_KEYS).join(',')];
+  for (const p of data) lines.push([new Date(p.t * 1000).toISOString()].concat(CSV_KEYS.map((k) => (p[k] == null ? '' : p[k]))).join(','));
+  const a = el('a', { href: URL.createObjectURL(new Blob([lines.join('\n') + '\n'], { type: 'text/csv' })), download: 'casebmc-history.csv' });
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+};
+
+// --- Hardware details (drawn only while open) -------------------------------
+function drawHardware() {
+  if (!$('hw').open || !status) return;
+  const d = status, s = d.system, f = d.fan;
+  const group = (title, pairs) => {
+    const kv = el('dl', { className: 'kv' });
+    for (const [k, v] of pairs) if (v != null && v !== '') kv.append(el('dt', { textContent: k }), el('dd', { textContent: v }));
+    return el('section', {}, el('h3', { textContent: title }), kv);
+  };
+  const th = s.throttle || {};
+  const groups = [
+    group('Processor', [
+      ['cores', s.cpu_per_core.map((x) => x.toFixed(0) + '%').join(' ')],
+      ['frequency', s.cpu_freq_mhz != null ? (s.cpu_freq_mhz / 1000).toFixed(2) + ' GHz (' + (s.cpu_freq_min_mhz / 1000).toFixed(1) + '–' + (s.cpu_freq_max_mhz / 1000).toFixed(1) + ')' : ''],
+      ['load', s.load.map((x) => x.toFixed(2)).join(' ')],
+      ['processes', String(s.processes)],
+      ['throttling', th.undervoltage ? 'undervoltage' : th.throttled ? 'throttled' : th.throttled_occurred || th.undervoltage_occurred ? 'none now (it happened since boot)' : 'none'],
+      ['up', span(s.uptime)],
+    ]),
+    group('Fan', [['level', f.level_name], ['speed', f.rpm != null ? f.rpm + ' RPM' : ''], ['case fans', f.gpio_fan_on == null ? '' : f.gpio_fan_on ? 'on' : 'off'], ['controlled by', f.controller], ['curve', f.curve]]),
+  ];
+  for (const k of s.disks) groups.push(group('Disk ' + k.name, [['kind', k.kind], ['size', fmtBytes(k.size)], ['used', k.mounted ? fmtBytes(k.fs_used) + ' of ' + fmtBytes(k.fs_total) : 'not mounted'], ['temperature', k.temperature != null ? tText(k.temperature) : ''], ['mounted at', (k.mountpoints || []).join(', ')]]));
+  for (const n of s.net.filter((x) => x.up)) groups.push(group('Network ' + n.name, [['kind', n.kind], ['IPv4', n.ipv4.join(', ')], ['IPv6', n.ipv6.join('\n')], ['MAC', n.mac], ['now', fmtBytes(n.rx_bps) + '/s down, ' + fmtBytes(n.tx_bps) + '/s up']]));
+  if (d.ups) {
+    const u = d.ups;
+    const v = (mv) => (mv / 1000).toFixed(2) + ' V';
+    const w = (mv, ma) => ((mv * ma) / 1e6).toFixed(1) + ' W';
+    groups.push(group('Power', [['battery', u.percent + '%, ' + v(u.battery_mv) + ', ' + (u.battery_ma / 1000).toFixed(2) + ' A'], ['input', u.input_present ? v(u.input_mv) + ', ' + w(u.input_mv, u.input_ma) : 'unplugged'], ['to the Pi', v(u.output_mv) + ', ' + w(u.output_mv, u.output_ma)], ['time left', u.runtime_secs ? Math.round(u.runtime_secs / 60) + ' min' : '']]));
+  }
+  groups.push(group('casebmc', [['version', d.version], ['model', d.model.name], ['running for', span(d.daemon_uptime)]]));
+  $('hwlist').replaceChildren(...groups);
+}
+$('hw').addEventListener('toggle', drawHardware);
 
 async function tick() {
   try {
@@ -296,156 +466,32 @@ async function tick() {
     unit = d.temperature_unit;
     host = d.hostname;
     $('host').textContent = d.hostname;
-    $('model').textContent = d.model.name + ' · casebmc ' + d.version + (version ? ' · casebmc-server ' + version : '');
+    $('model').textContent = d.model.name + ', casebmc ' + d.version + (version ? ', casebmc-server ' + version : '');
     sysAlerts = [];
-    const cores = s.cpu_per_core.map((x) => x.toFixed(0) + '%').join(' ');
-    const freq = s.cpu_freq_mhz != null ? (s.cpu_freq_mhz / 1000).toFixed(2) + ' GHz · ' : '';
     const t = s.cpu_temperature;
-    const tLevel = t == null ? '' : level(t, 70, 80);
-    if (tLevel === 'bad') sysAlerts.push('CPU temperature is ' + tText(t));
-    const fanBad = f.stalled || f.failsafe;
+    if (t != null && t >= 80) sysAlerts.push('CPU temperature is ' + tText(t));
     if (f.stalled) sysAlerts.push('The fan has stalled');
-    if (f.failsafe) sysAlerts.push('The fan is in failsafe (the temperature cannot be read)');
-    const cards = [
-      card({ title: 'CPU', value: pct(s.cpu_percent), unit: '%', meter: s.cpu_percent / 100, level: level(s.cpu_percent, 85, 95), sub: freq + s.cpu_count + ' cores · load ' + s.load.map((x) => x.toFixed(2)).join(' '), more: cores, moreName: 'Per core' }),
-      card({ title: 'Temperature', value: tText(t), meter: t == null ? null : t / 90, level: tLevel, tag: tLevel === 'bad' ? 'hot' : tLevel ? 'warm' : '', sub: s.nvme_temperature != null ? 'NVMe ' + tText(s.nvme_temperature) : '' }),
-      card({ title: 'Memory', value: pct(s.memory_percent), unit: '%', meter: s.memory_percent / 100, level: level(s.memory_percent, 85, 95), sub: fmtBytes(s.memory_used) + ' / ' + fmtBytes(s.memory_total) + (s.swap_total ? ' · swap ' + fmtBytes(s.swap_used) : '') }),
-      card({ title: 'Fan', value: f.level_name, level: fanBad ? 'bad' : '', tag: f.stalled ? 'stalled' : f.failsafe ? 'failsafe' : '', sub: [f.rpm != null ? f.rpm + ' RPM' : '', f.gpio_fan_on != null ? 'case fans ' + (f.gpio_fan_on ? 'on' : 'off') : '', f.controller].filter(Boolean).join(' · ') }),
-    ];
-    for (const k of s.disks) {
-      if (!k.mounted) continue;
-      const lv = level(k.percent, 85, 95);
-      if (lv === 'bad') sysAlerts.push('Disk ' + k.name + ' is ' + pct(k.percent) + '% full');
-      cards.push(card({ title: 'Disk ' + k.name, value: pct(k.percent), unit: '%', meter: k.percent / 100, level: lv, tag: lv ? 'almost full' : '', sub: fmtBytes(k.fs_used) + ' / ' + fmtBytes(k.fs_total) + (k.temperature != null ? ' · ' + tText(k.temperature) : '') }));
-    }
-    if (d.ups) {
-      const u = d.ups;
-      const v = (mv) => (mv / 1000).toFixed(2) + ' V';
-      if (u.on_battery) sysAlerts.push('Running on battery (' + u.percent + '%)');
-      cards.push(card({ title: 'Battery', value: String(u.percent), unit: '%', meter: u.percent / 100, level: u.on_battery ? (u.percent <= 20 ? 'bad' : 'warn') : '', tag: u.on_battery ? 'on battery' : '', sub: (u.charging ? 'charging' : u.on_battery ? 'discharging' : 'idle') + ' · ' + v(u.battery_mv) + (u.runtime_secs ? ' · ' + Math.round(u.runtime_secs / 60) + ' min left' : '') }));
-      cards.push(card({ title: 'Input', value: u.input_present ? v(u.input_mv) : 'unplugged', level: u.input_present ? '' : 'bad', sub: u.input_present ? (u.input_ma / 1000).toFixed(2) + ' A · ' + ((u.input_mv * u.input_ma) / 1e6).toFixed(1) + ' W' : '' }));
-      cards.push(card({ title: 'Pi power', value: ((u.output_mv * u.output_ma) / 1e6).toFixed(1), unit: 'W', sub: v(u.output_mv) + ' · ' + (u.output_ma / 1000).toFixed(2) + ' A' }));
-    }
-    for (const n of s.net.filter((x) => x.up)) {
-      const addr = n.ipv4.concat(n.ipv6);
-      cards.push(card({ title: n.name, value: n.ipv4[0] || n.ipv6[0] || 'no address', sub: '↓ ' + fmtBytes(n.rx_bps) + '/s  ↑ ' + fmtBytes(n.tx_bps) + '/s', more: (n.mac ? 'MAC ' + n.mac + '\n' : '') + addr.join('\n'), moreName: 'Addresses' }));
-    }
+    if (f.failsafe) sysAlerts.push('The fan is in failsafe: the temperature cannot be read');
+    for (const k of s.disks) if (k.mounted && k.percent >= 95) sysAlerts.push('Disk ' + k.name + ' is ' + pct(k.percent) + '% full');
+    if (d.ups && d.ups.on_battery) sysAlerts.push('Running on battery (' + d.ups.percent + '%)');
+    if (d.ups && !d.ups.input_present) sysAlerts.push('The power input is unplugged');
     const th = s.throttle;
-    if (th && (th.undervoltage || th.throttled)) {
-      sysAlerts.push(th.undervoltage ? 'Undervoltage: the power supply is too weak' : 'The CPU is throttled');
-      cards.push(card({ title: 'Power', value: 'throttled', level: 'bad', tag: th.undervoltage ? 'undervoltage' : '', sub: th.undervoltage ? 'Use a stronger power supply' : '' }));
-    }
-    $('cards').replaceChildren(...cards);
-    lastOk = Date.now();
-    live(true, 'Live · ' + clock(lastOk / 1000, true));
+    if (th && th.undervoltage) sysAlerts.push('Undervoltage: the power supply is too weak');
+    else if (th && th.throttled) sysAlerts.push('The CPU is throttled');
+    drawReadings(readingsOf(d));
+    drawHardware();
+    live(true, 'Updated ' + clock(Date.now() / 1000, true));
   } catch (e) {
     status = null;
-    if (e.network) { live(false, 'Offline · retrying'); return; }
-    live(true, 'Live · casebmc not answering');
+    if (e.network) { live(false, 'Offline, retrying'); return; }
+    live(true, 'casebmc not answering');
     sysAlerts = ['casebmc is not answering: ' + e.message];
-    $('cards').replaceChildren(card({ title: 'casebmc', value: 'unavailable', level: 'bad', sub: e.message }));
+    built = '';
+    rows.clear();
+    $('readings').replaceChildren(el('div', { className: 'rrow' }, el('p', { className: 'k-bad', style: 'grid-column:1/-1;margin:0', textContent: 'No readings: casebmc is not answering (' + e.message + ').' })));
   }
   drawAlerts();
 }
-
-// --- History -----------------------------------------------------------------
-const RANGES = [['5 min', 300], ['30 min', 1800], ['1 h', 3600], ['6 h', 21600], ['24 h', 86400]];
-const SERIES = [
-  { k: 'cpu_temperature', name: 'Temperature', c: 1, fmt: (x) => toUnit(x).toFixed(1) + '°' + unit, map: (x) => toUnit(x), on: true },
-  { k: 'cpu_percent', name: 'CPU', c: 2, fmt: (x) => x.toFixed(0) + '%', on: true },
-  { k: 'memory_percent', name: 'Memory', c: 3, fmt: (x) => x.toFixed(0) + '%', on: true },
-  { k: 'fan_rpm', name: 'Fan', c: 4, fmt: (x) => x.toFixed(0) + ' RPM', on: true },
-  { k: 'fan_level', name: 'Fan level', c: 5, fmt: (x) => x.toFixed(0) },
-  { k: 'net_rx_bps', name: 'Download', c: 6, fmt: (x) => fmtBytes(x) + '/s' },
-  { k: 'net_tx_bps', name: 'Upload', c: 7, fmt: (x) => fmtBytes(x) + '/s' },
-  { k: 'battery_percent', name: 'Battery', c: 8, fmt: (x) => x.toFixed(0) + '%', on: true },
-];
-let range = 3600;
-let samples = [];
-const rangeName = () => RANGES.find((r) => r[1] === range)[0];
-
-function chart(s) {
-  const data = samples.filter((p) => p[s.k] != null);
-  const fig = el('figure', { className: 'chart c' + s.c });
-  const now = data.length ? s.fmt(data[data.length - 1][s.k]) : '--';
-  const cv = el('span', { className: 'cv', textContent: now });
-  fig.append(el('figcaption', {}, el('span', { className: 'cn' }, el('span', { className: 'sw' }), s.name), cv));
-  if (data.length < 2) {
-    fig.append(el('div', { className: 'empty', textContent: 'Collecting data: the line appears after a few readings.' }));
-    return fig;
-  }
-  const W = 300, H = 100, t0 = Date.now() / 1000 - range;
-  const val = (p) => (s.map ? s.map(p[s.k]) : p[s.k]);
-  let low = data[0], high = data[0];
-  for (const p of data) { if (val(p) < val(low)) low = p; if (val(p) > val(high)) high = p; }
-  let lo = val(low), hi = val(high);
-  if (hi - lo < 1e-9) { lo -= 1; hi += 1; }
-  const pad = (hi - lo) * 0.1; lo -= pad; hi += pad;
-  const x = (t) => (((t - t0) / range) * W).toFixed(1);
-  const y = (v) => (H - ((v - lo) / (hi - lo)) * H).toFixed(1);
-  const pts = data.map((p) => x(p.t) + ',' + y(val(p))).join(' ');
-  const lowText = s.fmt(low[s.k]), highText = s.fmt(high[s.k]);
-  const svg = svgEl('svg', { viewBox: '0 0 ' + W + ' ' + H, preserveAspectRatio: 'none', role: 'img', 'aria-label': s.name + ', last ' + rangeName() + ': now ' + now + ', lowest ' + lowText + ', highest ' + highText });
-  for (const gy of [25, 50, 75]) svg.append(svgEl('line', { class: 'grid-line', x1: 0, x2: W, y1: gy, y2: gy, 'vector-effect': 'non-scaling-stroke' }));
-  svg.append(svgEl('polygon', { class: 'area', points: x(data[0].t) + ',' + H + ' ' + pts + ' ' + x(data[data.length - 1].t) + ',' + H }));
-  svg.append(svgEl('polyline', { class: 'line', points: pts, 'vector-effect': 'non-scaling-stroke' }));
-  const cur = svgEl('line', { class: 'cursor', x1: -10, x2: -10, y1: 0, y2: H, 'vector-effect': 'non-scaling-stroke' });
-  svg.append(cur);
-  // Pointing at the chart shows the reading at that time.
-  svg.onpointermove = (e) => {
-    const r = svg.getBoundingClientRect();
-    const t = t0 + ((e.clientX - r.left) / r.width) * range;
-    let best = data[0];
-    for (const p of data) if (Math.abs(p.t - t) < Math.abs(best.t - t)) best = p;
-    cur.setAttribute('x1', x(best.t));
-    cur.setAttribute('x2', x(best.t));
-    cv.textContent = s.fmt(best[s.k]) + ' at ' + clock(best.t);
-  };
-  svg.onpointerleave = () => { cur.setAttribute('x1', -10); cur.setAttribute('x2', -10); cv.textContent = now; };
-  fig.append(svg, el('div', { className: 'axis' }, el('span', { textContent: lowText === highText ? 'steady at ' + lowText : 'low ' + lowText + ' · high ' + highText }), el('span', { textContent: 'last ' + rangeName() })));
-  return fig;
-}
-
-function drawCharts() {
-  const shown = SERIES.filter((s) => s.on && samples.some((p) => p[s.k] != null));
-  $('charts').replaceChildren(...(shown.length ? shown.map(chart) : [el('div', { className: 'empty', textContent: samples.length ? 'Pick a series above.' : 'No history yet: casebmcd keeps it in memory from its start.' })]));
-  $('hinfo').textContent = samples.length ? samples.length + ' points, kept in memory by casebmcd' : '';
-}
-
-async function loadHistory() {
-  try {
-    samples = await get('/api/v1/history?seconds=' + range + '&points=300');
-  } catch (e) {
-    samples = [];
-    $('hinfo').textContent = 'History unavailable: ' + e.message;
-  }
-  drawCharts();
-}
-
-function buildHistoryBar() {
-  $('ranges').replaceChildren(...RANGES.map(([name, secs]) => {
-    const b = el('button', { type: 'button', textContent: name });
-    b.setAttribute('aria-pressed', String(secs === range));
-    b.onclick = () => { range = secs; buildHistoryBar(); loadHistory(); $('ranges').querySelector('[aria-pressed=true]').focus(); };
-    return b;
-  }));
-  $('series').replaceChildren(...SERIES.filter((s) => s.k !== 'battery_percent' || !status || status.ups).map((s) => {
-    const c = el('input', { type: 'checkbox', checked: !!s.on });
-    c.onchange = () => { s.on = c.checked; drawCharts(); };
-    return el('label', { className: 'c' + s.c }, c, el('span', { className: 'sw' }), s.name);
-  }));
-}
-
-$('csv').onclick = async () => {
-  let data;
-  try { data = await get('/api/v1/history?seconds=' + range); } catch (e) { toast('CSV: ' + e.message, 'bad'); return; }
-  const keys = SERIES.map((s) => s.k);
-  const rows = [['time'].concat(keys).join(',')];
-  for (const p of data) rows.push([new Date(p.t * 1000).toISOString()].concat(keys.map((k) => (p[k] == null ? '' : p[k]))).join(','));
-  const a = el('a', { href: URL.createObjectURL(new Blob([rows.join('\n') + '\n'], { type: 'text/csv' })), download: 'casebmc-history.csv' });
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-};
 
 // --- casebmc settings and actions (token) ------------------------------------
 const STYLES = ['solid', 'breathing', 'flow', 'flow_reverse', 'rainbow', 'rainbow_reverse', 'hue_cycle'];
@@ -470,14 +516,14 @@ const SETTINGS = [
   ['UPS', 'ups.buzzer_volume', 'Buzzer volume (0-10)', 'number', (d) => d.model.features.ups],
 ];
 const ACTIONS = [
-  ['OLED next page', { cmd: 'action', action: 'oled_next' }],
-  ['LEDs on/off', { cmd: 'action', action: 'rgb_toggle' }],
-  ['Test notification', { cmd: 'notify_test' }],
-  ['Clear history', { cmd: 'history_clear' }, ['Clear the history?', 'casebmcd forgets the readings it keeps in memory.', 'Clear', true]],
+  ['Next OLED page', { cmd: 'action', action: 'oled_next' }],
+  ['Turn LEDs on or off', { cmd: 'action', action: 'rgb_toggle' }],
+  ['Send a test notification', { cmd: 'notify_test' }],
+  ['Clear history', { cmd: 'history_clear' }, ['casebmcd forgets the readings it keeps in memory.', 'Clear history']],
 ];
 const POWER = [
-  ['Reboot', { cmd: 'action', action: 'reboot' }, ['Reboot the Raspberry Pi?', 'Every stack stops and the dashboard is gone until it is back.', 'Reboot', true]],
-  ['Shut down', { cmd: 'action', action: 'shutdown' }, ['Shut down the Raspberry Pi?', 'It stays off until its power is cycled or its button is pressed.', 'Shut down', true]],
+  ['Reboot', { cmd: 'action', action: 'reboot' }, ['Every stack stops, and this page is gone until the Pi is back.', 'Reboot now']],
+  ['Shut down', { cmd: 'action', action: 'shutdown' }, ['The Pi stays off until its power is cycled or its button is pressed.', 'Shut down now']],
 ];
 const casebmc = (req) => api('/api/v1/casebmc', req);
 const getKey = (obj, key) => key.split('.').reduce((o, k) => (o == null ? undefined : o[k]), obj);
@@ -507,23 +553,41 @@ function field(key, label, kind, cur) {
     const value = kind === 'bool' ? String(input.checked) : input.value;
     try { await casebmc({ cmd: 'config_set', key, value }); said('Saved'); tick(); } catch (e) { said(e.message, true); }
   };
-  const reset = el('button', { type: 'button', className: 'def', textContent: 'Default', title: 'Back to the file or model default' });
+  const reset = el('button', { type: 'button', className: 'quiet', textContent: 'Reset', title: 'Back to the file or model default' });
   reset.setAttribute('aria-label', label + ': back to the default');
   reset.onclick = async () => {
-    try { await casebmc({ cmd: 'config_unset', key }); toast(label + ': back to the default'); loadPanel(); tick(); } catch (e) { said(e.message, true); }
+    try { await casebmc({ cmd: 'config_unset', key }); toast(label + ' is back to its default'); loadPanel(); tick(); } catch (e) { said(e.message, true); }
   };
   return el('div', { className: 'field' }, el('label', { htmlFor: id, textContent: label }), el('div', { className: 'ctl' }, input, reset), note);
 }
 
+// A button whose action may ask, in place, for a second press.
 function actionButton([name, body, confirmWith], danger) {
-  const b = el('button', { type: 'button', textContent: name, className: danger ? 'danger' : '' });
-  b.onclick = async () => {
-    if (confirmWith && !(await ask(...confirmWith))) return;
+  const slot = el('span', { className: 'row' });
+  const run = async (b) => {
     b.disabled = true;
     try { await casebmc(body); toast(name + ': done'); if (body.cmd === 'history_clear') loadHistory(); } catch (e) { toast(name + ': ' + e.message, 'bad'); }
     b.disabled = false;
   };
-  return b;
+  const plain = () => {
+    const b = el('button', { type: 'button', textContent: name, className: danger ? 'danger' : '' });
+    b.onclick = () => (confirmWith ? asking() : run(b));
+    slot.replaceChildren(b);
+    return b;
+  };
+  const asking = () => {
+    const [text, ok] = confirmWith;
+    const timer = setTimeout(plain, 10000);
+    const yes = el('button', { type: 'button', className: 'go-danger', textContent: ok });
+    const no = el('button', { type: 'button', textContent: 'Cancel' });
+    yes.onclick = () => { clearTimeout(timer); run(plain()); };
+    no.onclick = () => { clearTimeout(timer); plain().focus(); };
+    slot.onkeydown = (e) => { if (e.key === 'Escape' && slot.contains(yes)) no.onclick(); };
+    slot.replaceChildren(el('span', { className: 's', textContent: text }), yes, no);
+    yes.focus();
+  };
+  plain();
+  return slot;
 }
 
 async function loadPanel() {
@@ -541,7 +605,7 @@ async function loadPanel() {
     $('actions').replaceChildren(...ACTIONS.map((a) => actionButton(a)));
     $('power').replaceChildren(...POWER.map((a) => actionButton(a, true)));
     const ev = await casebmc({ cmd: 'events', n: 50 });
-    $('events').textContent = ev.map((e) => when(e.time) + '  ' + e.name + (e.detail ? '  ' + e.detail : '')).join('\n') || 'no events yet';
+    $('events').textContent = ev.map((e) => when(e.time) + '  ' + e.name + (e.detail ? '  ' + e.detail : '')).join('\n') || 'No events since casebmcd started.';
     $('panel').hidden = false;
   } catch (e) {
     $('panel').hidden = true;
@@ -560,6 +624,7 @@ function signedIn() {
   $('logout').hidden = $('tokenon').hidden = !token;
   $('login').hidden = !!token;
   if (token) openAuth(false);
+  clearConfirm();
   drawStacks();
   if ($('control').open) loadPanel(); else $('needtoken').hidden = !!token;
 }
@@ -588,17 +653,19 @@ $('authform').onsubmit = async (e) => {
   } catch (err) {
     token = '';
     openAuth(true);
-    $('autherr').textContent = err.message === 'wrong token' ? 'That token is not the dashboard\'s. Check it, or make a new one with `sudo casebmc-server web-token`.' : err.message;
+    $('autherr').textContent = err.message === 'wrong token' ? 'That is not the dashboard\'s token. Check it, or make a new one with `sudo casebmc-server web-token`.' : err.message;
   }
 };
 $('logout').onclick = () => { forget(); toast('Token forgotten', 'info'); $('login').focus(); };
 $('control').addEventListener('toggle', () => { if ($('control').open) loadPanel(); });
 
 get('/api/v1/summary').then((d) => { version = d.version; }).catch(() => {});
-buildHistoryBar();
+// A token kept from earlier in this tab may be an old one: check it once.
+if (token) api('/api/v1/auth').catch(() => {});
+buildRanges();
 signedIn();
 loadStacks();
-tick().then(() => { buildHistoryBar(); loadHistory(); });
+tick().then(loadHistory);
 // Nothing is asked for while the page is hidden; coming back refreshes at once.
 const every = (fn, ms) => setInterval(() => { if (!document.hidden) fn(); }, ms);
 every(tick, 2000);
