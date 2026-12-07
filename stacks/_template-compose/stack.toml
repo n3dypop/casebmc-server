@@ -23,6 +23,7 @@ description = "An example web server"
 # After each check: key=value lines that casebmc's OLED pages show as
 # services.list.<name>.values.<key> (README, "Values for the OLED").
 info = "info"
+# info_interval = 0             # run info at most this often (seconds; 0: after every check)
 # interval = 10
 # up_after = 3
 # down_after = 2

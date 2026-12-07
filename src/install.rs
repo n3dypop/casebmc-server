@@ -386,6 +386,7 @@ fn own_settings(s: &Spec) -> Spec {
         on_up: None,
         on_down: None,
         info: None,
+        info_interval: 0,
         interval: 0,
         up_after: 0,
         down_after: 0,
@@ -430,7 +431,8 @@ pub fn needs(name: &str, old: Option<&Spec>, new: &Spec, ch: &Changes, changed_u
         [&new.check, &new.on_up, &new.on_down, &new.info].iter().any(|c| runs(c, f))
             && ![&new.exec, &new.before_start, &new.reload].iter().any(|c| runs(c, f))
     };
-    let files_changed = ch.all().any(|f| f != stack::FILE && !monitor_only(f));
+    // secrets.example holds names only; nothing runs it.
+    let files_changed = ch.all().any(|f| f != stack::FILE && f != stack::SECRETS_FILE && !monitor_only(f));
     let settings_changed = toml_changed && old.is_none_or(|o| own_settings(o) != own_settings(new));
     let units_changed = changed_units.iter().any(|u| *u != monitor_unit(name));
     let setup_changed = new.setup.is_some() && (old.is_some_and(|o| o.setup != new.setup) || ch.all().any(|f| runs(&new.setup, f)));
@@ -706,6 +708,8 @@ mod tests {
         // A script only the monitor runs: nothing (read again at its next run).
         let info = spec("info = \"info\"\ncheck = \"bin/probe -q\"");
         assert_eq!(needs("web", Some(&info), &info, &ch(&["bin/info", "bin/probe"]), &[]), Needs::default());
+        // Nor the names of its secrets.
+        assert_eq!(needs("web", Some(&info), &info, &ch(&["secrets.example"]), &[]), Needs::default());
         // One the stack runs too counts.
         let shared = spec("check = \"run status\"");
         assert!(needs("web", Some(&shared), &shared, &ch(&["bin/run"]), &[]).stack);

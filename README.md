@@ -99,6 +99,7 @@ check = "bin/probe"          # the monitor's check: exit 0 is healthy
 on_up = "bin/announce"       # when the monitor finds it up
 on_down = "bin/withdraw"     # when it finds it down, and when it stops
 info = "bin/info"            # after each check: values for casebmc's OLED (below)
+info_interval = 60           # ... but at most this often (seconds; 0: every check)
 interval = 10                # seconds between checks
 up_after = 3                 # passing checks in a row to be up
 down_after = 2               # failing checks in a row to be down
@@ -146,8 +147,9 @@ up hands over without `on_down`.
 ### Values for the OLED
 
 `info` tells casebmc about the stack, for OLED pages of its own. The
-monitor runs it after each check (as root, like `check`, at most 15 s) and
-reads one `key=value` per line:
+monitor runs it after each check, or at most every `info_interval` seconds
+when that is set (as root, like `check`, at most 15 s), and reads one
+`key=value` per line:
 
 ```sh
 #!/bin/sh

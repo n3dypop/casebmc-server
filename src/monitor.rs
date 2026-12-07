@@ -292,11 +292,13 @@ struct Monitor<'a> {
     t: Tracker,
     /// The last problem with `info` written to the log (written once).
     info_note: String,
+    /// When `info` last ran.
+    info_ran: Option<Instant>,
 }
 
 impl Monitor<'_> {
     fn new<'a>(paths: &'a Paths, stack: &'a Stack, t: Tracker) -> Monitor<'a> {
-        Monitor { paths, stack, target: units::main_target(stack), t, info_note: String::new() }
+        Monitor { paths, stack, target: units::main_target(stack), t, info_note: String::new(), info_ran: None }
     }
 
     fn save(&self) {
@@ -329,6 +331,8 @@ impl Monitor<'_> {
         println!("{} -> {}: {}", self.t.state.name(), to.name(), reason);
         let r = self.hook(to == State::Up, HOOK_TIMEOUT);
         self.t.moved(to, r.is_ok(), unix_secs());
+        // The values from before the change are stale: refresh them now.
+        self.info_ran = None;
         if let Err(e) = r {
             self.t.detail = e;
         }
@@ -353,10 +357,17 @@ impl Monitor<'_> {
         }
     }
 
-    /// Runs `info` and keeps its values (none when it fails).
+    /// Runs `info` (at most every `info_interval`) and keeps its values
+    /// (none when it fails).
     fn info(&mut self) {
         let Some(info) = &self.stack.spec.info else { return };
+        let every = Duration::from_secs(self.stack.spec.info_interval);
+        if self.info_ran.is_some_and(|t| t.elapsed() < every) {
+            return;
+        }
         let o = self.sh(info, INFO_TIMEOUT);
+        // A failure is tried again at the next check.
+        self.info_ran = o.ok.then(Instant::now);
         let (values, skipped) = if o.ok { parse_values(&o.stdout) } else { (Map::new(), Vec::new()) };
         let note = if !o.ok {
             format!("info failed: {}", o.message)
@@ -700,6 +711,24 @@ mod tests {
         m.save();
         assert!(state::read(&paths, "web").unwrap().get("values").is_none(), "a failing info leaves no values");
         assert!(m.info_note.starts_with("info failed"));
+        assert!(m.info_ran.is_none(), "a failure is tried again at the next check");
+
+        // info_interval: a success holds the values until it has passed;
+        // a change of state has info run at the next check.
+        let out = d.path().join("info.out");
+        std::fs::write(&out, "n=5\n").unwrap();
+        s.spec.info = Some(format!("cat {}", out.display()));
+        s.spec.info_interval = 3600;
+        let mut m = Monitor::new(&paths, &s, Tracker::new(100));
+        m.info();
+        assert_eq!(m.t.values["n"], json!(5));
+        std::fs::write(&out, "n=6\n").unwrap();
+        m.info();
+        assert_eq!(m.t.values["n"], json!(5), "not run again within info_interval");
+        let to = if m.t.state == State::Up { State::Down } else { State::Up };
+        m.go(to, "test");
+        m.info();
+        assert_eq!(m.t.values["n"], json!(6), "run again after a change of state");
     }
 
     #[test]

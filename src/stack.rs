@@ -44,6 +44,9 @@ pub struct Spec {
     pub on_up: Option<String>,
     pub on_down: Option<String>,
     pub info: Option<String>,
+    /// `info` runs at most this often (seconds); 0: after every check.
+    #[serde(default)]
+    pub info_interval: u64,
     #[serde(default = "default_interval")]
     pub interval: u64,
     #[serde(default = "default_up_after")]
@@ -188,6 +191,9 @@ impl Spec {
         }
         if !(1..=3600).contains(&self.interval) {
             e.push("interval must be 1-3600 (seconds)".into());
+        }
+        if self.info_interval > 86400 {
+            e.push("info_interval must be 0-86400 (seconds)".into());
         }
         if !(1..=1000).contains(&self.up_after) || !(1..=1000).contains(&self.down_after) || self.restart_after > 1000 {
             e.push("up_after and down_after must be 1-1000, restart_after 0-1000".into());
@@ -456,6 +462,8 @@ mod tests {
         assert_eq!(problems("kind = \"local\"\nexec = \"a\"\nschedule = \"04:00; rm\"", false).len(), 1);
         assert_eq!(problems("kind = \"local\"\nexec = \"a\"\nschedule = \"04:00\"\nreload = \"r\"\nrestart_after = 2", false).len(), 2);
         assert_eq!(problems("kind = \"compose\"\ndescription = \"a\\nb\"\ninterval = 0\nup_after = 0", true).len(), 3);
+        assert_eq!(problems("kind = \"compose\"\ninfo_interval = 86401", true), ["info_interval must be 0-86400 (seconds)"]);
+        assert!(problems("kind = \"compose\"\ninfo_interval = 60", true).is_empty());
     }
 
     #[test]
