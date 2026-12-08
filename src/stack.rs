@@ -327,12 +327,12 @@ impl Stack {
         self.spec.mode()
     }
 
-    /// What the OLED shows.
     /// Its links, `{host}` filled in with `host`.
     pub fn links(&self, host: &str) -> Vec<(String, String)> {
         self.spec.links.iter().map(|(n, u)| (n.clone(), u.replace("{host}", host))).collect()
     }
 
+    /// What the OLED shows.
     pub fn label(&self) -> &str {
         if self.spec.label.is_empty() {
             &self.name
@@ -495,6 +495,17 @@ mod tests {
             .len(),
             4
         );
+        let nine: Vec<String> = (0..9).map(|i| format!("l{} = \"http://x/\"", i)).collect();
+        assert_eq!(problems(&format!("kind = \"compose\"\nlinks = {{ {} }}", nine.join(", ")), true), ["links: at most 8"]);
+        let long = format!("kind = \"compose\"\nlinks = {{ a = \"http://x/{}\", {} = \"http://x/\" }}", "a".repeat(500), "b".repeat(33));
+        assert_eq!(problems(&long, true).len(), 2);
+        assert_eq!(problems("kind = \"compose\"\nlinks = { a = \"HTTP://x/\", b = \"http://x/\\u0007\" }", true).len(), 2);
+        let s = Stack {
+            name: "a".into(),
+            dir: PathBuf::new(),
+            spec: Spec::parse("kind = \"compose\"\nlinks = { a = \"http://{host}:1/{host}\" }").unwrap(),
+        };
+        assert_eq!(s.links("pi"), [("a".to_string(), "http://pi:1/pi".to_string())]);
     }
 
     #[test]

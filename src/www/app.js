@@ -130,6 +130,9 @@ let focusKey = '';
 async function loadStacks() {
   try {
     stacks = await get('/api/v1/stacks');
+    // Someone selecting text in the list (to copy a value): redraw next time.
+    const sel = getSelection();
+    if (sel && !sel.isCollapsed && $('stacks').contains(sel.anchorNode)) return;
     drawStacks();
   } catch (e) {
     if (e.network) live(false, 'Offline, retrying');
@@ -205,7 +208,10 @@ function stackRow(s, word) {
   btn.setAttribute('aria-expanded', String(open));
   btn.setAttribute('aria-controls', id);
   btn.onclick = () => {
-    if (openStacks.has(s.name)) openStacks.delete(s.name); else openStacks.add(s.name);
+    if (openStacks.has(s.name)) {
+      openStacks.delete(s.name);
+      if (confirming && confirming.name === s.name) clearConfirm();
+    } else openStacks.add(s.name);
     focusKey = s.name + ':open';
     drawStacks();
   };
@@ -216,6 +222,7 @@ function stackRow(s, word) {
     name.append(el('div', { className: 'slinks' }, ...links.map((l) => {
       const a = el('a', { href: l.url, target: '_blank', rel: 'noopener noreferrer', title: l.url }, el('span', { textContent: l.name }), outIcon());
       a.setAttribute('aria-label', l.name + ' of ' + s.name + ' (opens in a new tab)');
+      a.dataset.key = s.name + ':link:' + l.name;
       return a;
     })));
   }
@@ -261,7 +268,7 @@ function details(s, m, said, id) {
     return el('div', { className: 'fgroup' }, el('h4', { textContent: title }), lead ? el('p', { className: 'report', textContent: lead }) : '', pairs.length ? dl : '');
   };
   const reported = Object.entries(m.values || {}).map(([k, v]) => [k, typeof v === 'string' ? v : JSON.stringify(v)]);
-  const svc = [['kind', KIND[s.mode] || s.mode], ['service', s.running || 'unknown']];
+  const svc = s.mode ? [['kind', KIND[s.mode] || s.mode], ['service', s.running || 'unknown']] : [];
   if (m.checked) svc.push(['last check', ago(m.checked), when(m.checked)]);
   if (m.ok != null) svc.push(['checks', m.ok + ' passed, ' + (m.ng || 0) + ' failed']);
   if (m.since) svc.push(['since', when(m.since)]);
@@ -325,7 +332,7 @@ $('stacks').addEventListener('keydown', (e) => {
 async function op(s, what) {
   if (busy.has(s.name)) return;
   busy.set(s.name, what);
-  focusKey = s.name + ':logs';
+  focusKey = s.name + ':open';
   drawStacks();
   try {
     const out = await api('/api/v1/stacks/' + s.name + '/' + what, {});
@@ -384,7 +391,15 @@ function readingsOf(d) {
   const tl = t == null ? '' : level(t, 70, 80);
   out.push({ key: 'temp', name: 'Temperature', sub: s.nvme_temperature != null ? 'NVMe ' + tText(s.nvme_temperature) : 'CPU', value: tText(t), level: tl, tag: tl === 'bad' ? 'hot' : tl ? 'warm' : '', series: [{ k: 'cpu_temperature', fmt: tText, map: toUnit }] });
   out.push({ key: 'mem', name: 'Memory', sub: fmtBytes(s.memory_used) + ' of ' + fmtBytes(s.memory_total) + (s.swap_used ? ', swap ' + fmtBytes(s.swap_used) : ''), value: pct(s.memory_percent), unit: '%', level: level(s.memory_percent, 85, 95), series: [{ k: 'memory_percent', fmt: (x) => pct(x) + '%' }] });
-  out.push({ key: 'fan', name: 'Fan', sub: [f.rpm != null ? f.rpm + ' RPM' : '', f.gpio_fan_on != null ? 'case fans ' + (f.gpio_fan_on ? 'on' : 'off') : ''].filter(Boolean).join(', ') || f.controller, value: f.level_name, level: f.stalled || f.failsafe ? 'bad' : '', tag: f.stalled ? 'stalled' : f.failsafe ? 'failsafe' : '', series: [{ k: 'fan_rpm', fmt: (x) => x.toFixed(0) + ' RPM' }, { k: 'fan_level', fmt: (x) => 'level ' + x.toFixed(0) }] });
+  // The Pi 5's own fan and the case fans are separate: one row each, so
+  // "off" for the one is not read as the other.
+  const runBy = { kernel: 'run by the kernel', casebmc: 'run by casebmc', failsafe: 'failsafe: full speed' };
+  const fanSub = [f.rpm != null ? f.rpm + ' RPM' : '', f.controller ? runBy[f.controller] || f.controller : ''].filter(Boolean).join(', ');
+  // Case fans alone (no Pi 5 fan): their row says it all, unless something is wrong.
+  if (f.pwm_present || f.gpio_fan_on == null || f.stalled || f.failsafe) out.push({ key: 'fan', name: f.pwm_present ? 'Pi 5 fan' : 'Fan', sub: fanSub, value: f.level_name, level: f.stalled || f.failsafe ? 'bad' : '', tag: f.stalled ? 'stalled' : f.failsafe ? 'failsafe' : '', series: [{ k: 'fan_rpm', fmt: (x) => x.toFixed(0) + ' RPM' }, { k: 'fan_level', fmt: (x) => 'level ' + x.toFixed(0) }] });
+  if (f.gpio_fan_on != null) {
+    out.push({ key: 'casefan', name: 'Case fans', sub: 'switched on GPIO', value: f.gpio_fan_on ? 'on' : 'off', series: [], note: 'on or off only, no speed sensor' });
+  }
   for (const k of s.disks) {
     if (!k.mounted) continue;
     const lv = level(k.percent, 85, 95);
@@ -408,7 +423,8 @@ function drawReadings(list) {
     rows.clear();
     $('readings').replaceChildren(...list.map((r) => {
       const o = { sub: el('span', { className: 's' }), value: el('div', { className: 'rvalue' }), trace: el('div', { className: 'rtrace' }), range: el('div', { className: 'rrange' }) };
-      o.row = el('div', { className: 'rrow' }, el('div', { className: 'rlabel' }, el('h3', { textContent: r.name }), o.sub), o.value, o.trace, o.range);
+      o.title = el('h3');
+      o.row = el('div', { className: 'rrow' }, el('div', { className: 'rlabel' }, o.title, o.sub), o.value, o.trace, o.range);
       rows.set(r.key, o);
       return o.row;
     }));
@@ -418,6 +434,7 @@ function drawReadings(list) {
     const first = !o.spec;
     o.spec = r;
     o.row.className = 'rrow' + (r.level ? ' lv-' + r.level : '');
+    o.title.textContent = r.name;
     o.sub.textContent = r.sub || '';
     o.value.replaceChildren(r.value, r.unit ? el('small', { textContent: r.unit }) : '', r.tag ? el('span', { className: 'tag', textContent: r.tag }) : '');
     if (r.bar != null) {
@@ -432,6 +449,11 @@ function drawTrace(o) {
   if (!r || r.bar != null) return;
   const ser = r.series.find((x) => samples.some((p) => p[x.k] != null));
   const data = ser ? samples.filter((p) => p[ser.k] != null) : [];
+  if (r.note) {
+    o.trace.replaceChildren(el('div', { className: 'none', textContent: r.note }));
+    o.range.textContent = '';
+    return;
+  }
   if (data.length < 2) {
     o.trace.replaceChildren(el('div', { className: 'none', textContent: samples.length && !ser ? 'not recorded by casebmcd' : 'collecting, the trace starts after a few readings' }));
     o.range.textContent = '';

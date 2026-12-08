@@ -69,7 +69,8 @@ label{font-size:var(--fs-3)}
 @keyframes spin{to{transform:rotate(360deg)}}
 @media (pointer:coarse){button,select,input:not([type=checkbox]){min-height:44px}input[type=checkbox]{width:22px;height:22px}}
 /* Work areas */
-main{display:grid;gap:28px;padding-top:24px;padding-bottom:48px}
+main{display:grid;gap:28px}
+main.wrap{padding-top:24px;padding-bottom:48px}
 .panel{background:var(--panel);border:1px solid var(--line);border-radius:8px}
 .phead{display:flex;align-items:center;justify-content:space-between;gap:8px 16px;flex-wrap:wrap;padding:14px 18px}
 .phead h2{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap}
@@ -180,7 +181,7 @@ legend{font-size:var(--fs-3);font-weight:600;padding:0;margin-bottom:4px}
 .toast button{min-height:28px;padding:0 6px}
 @keyframes rise{from{transform:translateY(6px);opacity:0}}
 @media (max-width:760px){
-.wrap{padding:0 14px}
+.wrap{padding-left:14px;padding-right:14px}
 header{position:static}
 .scols{display:none}
 .gtitle{padding-left:14px;padding-right:14px}

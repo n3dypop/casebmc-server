@@ -498,7 +498,14 @@ mod tests {
         let (code, v) = http(port, "GET", "/api/v1/stacks", None, "");
         assert_eq!((code, &v["data"][0]["name"], &v["data"][0]["description"]), (200, &json!("dns"), &json!("DNS")), "{}", v);
         let url = v["data"][0]["links"][0]["url"].as_str().unwrap();
-        assert!(v["data"][0]["links"][0]["name"] == "admin" && url.starts_with("http://dns.") && !url.contains("{host}"), "{}", v);
+        assert!(
+            v["data"][0]["links"][0]["name"] == "admin"
+                && url.starts_with("http://dns.")
+                && !url.starts_with("http://dns./")
+                && !url.contains("{host}"),
+            "{}",
+            v
+        );
         assert_eq!(http(port, "GET", "/api/v1/status", None, "").1["data"]["hostname"], "pi");
         let (_, v) = http(port, "GET", "/api/v1/summary", None, "");
         assert_eq!((&v["data"]["total"], &v["data"]["casebmc"]["hostname"]), (&json!(1), &json!("pi")));
