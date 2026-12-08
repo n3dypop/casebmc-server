@@ -45,7 +45,7 @@ coverage_exclude:
 ## 3. Test File Conventions & Gate 1 (Test-Files-Only) Regex
 
 ```autopilot
-test_file_regex: ^tests/[A-Za-z0-9_-]+\.rs$
+test_file_regex: ^tests/(?:[A-Za-z0-9_-]+\.rs|(?:common|support|helpers|fixtures)/mod\.rs)$
 ```
 
 - Follow existing assertion and fixture conventions in the repository.
